@@ -28,6 +28,7 @@ use esp_idf_svc::wifi::{BlockingWifi, EspWifi};
 use namaz_vakti_logic::language::{self, Language, Msg};
 use namaz_vakti_logic::wifi_credentials::{PSK_MAX_LEN, SSID_MAX_LEN};
 
+use crate::framebuf::{self, BufferedDisplay};
 use crate::keyboard;
 use crate::text::{self, HAlign};
 use crate::touch::Xpt2046;
@@ -79,7 +80,7 @@ enum PickerChoice {
 /// that is the caller's job, so a failed connection can drop straight back into
 /// this flow with the same panel/touch handles.
 pub fn run_setup<D, SPI>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     touch: &mut Xpt2046<SPI>,
     calibration: &Calibration,
     wifi: &mut BlockingWifi<EspWifi<'static>>,
@@ -167,7 +168,12 @@ where
 
 /// Validates the assembled credentials; on success returns them, on failure
 /// flashes the reason and returns `None` so the caller re-runs the flow.
-fn finish<D>(display: &mut D, lang: Language, ssid: String, psk: String) -> Option<WifiCredentials>
+fn finish<D>(
+    display: &mut BufferedDisplay<D>,
+    lang: Language,
+    ssid: String,
+    psk: String,
+) -> Option<WifiCredentials>
 where
     D: DrawTarget<Color = Rgb565>,
 {
@@ -240,7 +246,7 @@ fn scan_networks(wifi: &mut BlockingWifi<EspWifi<'static>>) -> Vec<ScannedAp> {
 // --- Network picker ---
 
 fn run_picker<D, SPI>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     touch: &mut Xpt2046<SPI>,
     calibration: &Calibration,
     lang: Language,
@@ -296,65 +302,64 @@ fn picker_hit(x: i32, y: i32, n_aps: usize) -> Option<PickerChoice> {
     None
 }
 
-fn draw_picker<D>(display: &mut D, lang: Language, aps: &[ScannedAp]) -> anyhow::Result<()>
+fn draw_picker<D>(
+    display: &mut BufferedDisplay<D>,
+    lang: Language,
+    aps: &[ScannedAp],
+) -> anyhow::Result<()>
 where
     D: DrawTarget<Color = Rgb565>,
 {
-    display
-        .clear(crate::col_bg())
-        .map_err(|_| anyhow::anyhow!("draw error"))?;
-    settings_screen::draw_back_icon(display)?;
+    display.render_screen(crate::col_bg(), |fb| {
+        settings_screen::draw_back_icon(fb)?;
 
-    text::draw_line(
-        display,
-        language::text(lang, Msg::WifiSelectNetwork),
-        Point::new(240, 24),
-        HAlign::Center,
-        crate::col_text(),
-        lang,
-        text::Size::Medium,
-    )?;
-
-    if aps.is_empty() {
-        // No visible networks — still offer manual entry + rescan below the note.
         text::draw_line(
-            display,
-            language::text(lang, Msg::WifiNoNetworks),
-            Point::new(240, row_y(0) + 20),
+            fb,
+            language::text(lang, Msg::WifiSelectNetwork),
+            Point::new(240, 24),
             HAlign::Center,
-            crate::col_dim(),
+            crate::col_text(),
             lang,
-            text::Size::Small,
+            text::Size::Medium,
         )?;
-    }
 
-    for (i, ap) in aps.iter().enumerate() {
-        draw_row(display, i, &ap.ssid, Language::default(), false)?;
-        if !ap.open {
-            draw_lock(
-                display,
-                ROW_X + ROW_W as i32 - 18,
-                row_y(i) + ROW_H as i32 / 2,
+        if aps.is_empty() {
+            // No visible networks — still offer manual entry + rescan below the note.
+            text::draw_line(
+                fb,
+                language::text(lang, Msg::WifiNoNetworks),
+                Point::new(240, row_y(0) + 20),
+                HAlign::Center,
+                crate::col_dim(),
+                lang,
+                text::Size::Small,
             )?;
         }
-    }
-    // Action rows. Their labels are localized, so they render in the active
-    // script (the SSID rows above stay Latin — SSIDs aren't translatable).
-    draw_row(
-        display,
-        aps.len(),
-        language::text(lang, Msg::WifiEnterManually),
-        lang,
-        true,
-    )?;
-    draw_row(
-        display,
-        aps.len() + 1,
-        language::text(lang, Msg::WifiRescan),
-        lang,
-        true,
-    )?;
-    Ok(())
+
+        for (i, ap) in aps.iter().enumerate() {
+            draw_row(fb, i, &ap.ssid, Language::default(), false)?;
+            if !ap.open {
+                draw_lock(fb, ROW_X + ROW_W as i32 - 18, row_y(i) + ROW_H as i32 / 2)?;
+            }
+        }
+        // Action rows. Their labels are localized, so they render in the active
+        // script (the SSID rows above stay Latin — SSIDs aren't translatable).
+        draw_row(
+            fb,
+            aps.len(),
+            language::text(lang, Msg::WifiEnterManually),
+            lang,
+            true,
+        )?;
+        draw_row(
+            fb,
+            aps.len() + 1,
+            language::text(lang, Msg::WifiRescan),
+            lang,
+            true,
+        )?;
+        Ok(())
+    })
 }
 
 /// Draws one full-width picker row. `accent` tints the action rows so they read
@@ -370,6 +375,9 @@ where
     D: DrawTarget<Color = Rgb565>,
 {
     let y = row_y(index);
+    if !framebuf::band_overlaps_y(display.bounding_box(), y, ROW_H) {
+        return Ok(());
+    }
     let border = PrimitiveStyleBuilder::new()
         .stroke_color(if accent {
             crate::col_accent()
@@ -406,6 +414,9 @@ fn draw_lock<D>(display: &mut D, cx: i32, cy: i32) -> anyhow::Result<()>
 where
     D: DrawTarget<Color = Rgb565>,
 {
+    if !framebuf::band_overlaps_y(display.bounding_box(), cy - 6, 13) {
+        return Ok(());
+    }
     let color = crate::col_dim();
     // Body.
     Rectangle::new(Point::new(cx - 5, cy - 1), Size::new(10, 8))
@@ -419,4 +430,3 @@ where
         .map_err(|_| anyhow::anyhow!("draw error"))?;
     Ok(())
 }
-

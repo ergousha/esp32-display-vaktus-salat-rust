@@ -20,6 +20,7 @@ use embedded_hal::spi::SpiDevice;
 
 use namaz_vakti_logic::language::{self, Language, Msg};
 
+use crate::framebuf::{self, BufferedDisplay};
 use crate::text::{self, HAlign};
 use crate::touch::Xpt2046;
 use crate::touch_calibration::Calibration;
@@ -152,7 +153,7 @@ fn layout_keys(layer: Layer, lang: Language) -> Vec<PlacedKey> {
 /// optional Latin string shown right-aligned next to it (the WiFi SSID when
 /// entering a passphrase, or the location breadcrumb when searching).
 pub fn run_text_entry<D, SPI>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     touch: &mut Xpt2046<SPI>,
     calibration: &Calibration,
     lang: Language,
@@ -236,7 +237,7 @@ fn hit_key(x: i32, y: i32, layer: Layer, lang: Language) -> Option<KeyAction> {
 
 /// Full keyboard repaint: text field + every key for `layer`.
 fn draw_keyboard<D>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     lang: Language,
     title: Msg,
     context: Option<&str>,
@@ -246,22 +247,25 @@ fn draw_keyboard<D>(
 where
     D: DrawTarget<Color = Rgb565>,
 {
-    display
-        .clear(crate::col_bg())
-        .map_err(|_| anyhow::anyhow!("draw error"))?;
-    settings_screen::draw_back_icon(display)?;
-    draw_field_contents(display, lang, title, context, buf)?;
+    let keys = layout_keys(layer, lang);
+    let with_caret = format_field_text(buf);
 
-    for key in layout_keys(layer, lang) {
-        draw_key(display, &key)?;
-    }
-    Ok(())
+    display.render_screen(crate::col_bg(), |fb| {
+        settings_screen::draw_back_icon(fb)?;
+        if framebuf::band_overlaps_y(fb.bounding_box(), 0, KB_TOP as u32) {
+            draw_field_contents(fb, lang, title, context, &with_caret)?;
+        }
+        for key in &keys {
+            draw_key(fb, key)?;
+        }
+        Ok(())
+    })
 }
 
 /// Repaints just the title/field region (used on every keystroke so the keys
 /// don't flicker).
 fn draw_text_field<D>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     lang: Language,
     title: Msg,
     context: Option<&str>,
@@ -270,15 +274,16 @@ fn draw_text_field<D>(
 where
     D: DrawTarget<Color = Rgb565>,
 {
-    Rectangle::new(Point::new(0, 0), Size::new(480, (KB_TOP - 2) as u32))
-        .into_styled(embedded_graphics::primitives::PrimitiveStyle::with_fill(
-            crate::col_bg(),
-        ))
-        .draw(display)
-        .map_err(|_| anyhow::anyhow!("draw error"))?;
-    // The back icon lives in this band, so repaint it after the clear.
-    settings_screen::draw_back_icon(display)?;
-    draw_field_contents(display, lang, title, context, buf)
+    let with_caret = format_field_text(buf);
+    display.render_region(
+        Rectangle::new(Point::new(0, 0), Size::new(480, (KB_TOP - 2) as u32)),
+        crate::col_bg(),
+        |fb| {
+            // The back icon lives in this band, so repaint it after the clear.
+            settings_screen::draw_back_icon(fb)?;
+            draw_field_contents(fb, lang, title, context, &with_caret)
+        },
+    )
 }
 
 const FIELD_X: i32 = 8;
@@ -286,12 +291,26 @@ const FIELD_Y: i32 = 34;
 const FIELD_W: u32 = 464;
 const FIELD_H: u32 = 32;
 
+fn format_field_text(buf: &str) -> String {
+    // Entered text (Latin/mono). If it overflows the box, show the tail so the
+    // most-recently-typed characters stay visible. A trailing caret marks the
+    // cursor. The keyboard only emits ASCII, so byte length == char count and
+    // slicing on a byte boundary is safe.
+    let visible = (FIELD_W as usize - 16) / 9;
+    let shown: &str = if buf.len() > visible {
+        &buf[buf.len() - visible..]
+    } else {
+        buf
+    };
+    format!("{shown}_")
+}
+
 fn draw_field_contents<D>(
     display: &mut D,
     lang: Language,
     title: Msg,
     context: Option<&str>,
-    buf: &str,
+    with_caret: &str,
 ) -> anyhow::Result<()>
 where
     D: DrawTarget<Color = Rgb565>,
@@ -331,20 +350,9 @@ where
         .draw(display)
         .map_err(|_| anyhow::anyhow!("draw error"))?;
 
-    // Entered text (Latin/mono). If it overflows the box, show the tail so the
-    // most-recently-typed characters stay visible. A trailing caret marks the
-    // cursor. The keyboard only emits ASCII, so byte length == char count and
-    // slicing on a byte boundary is safe.
-    let visible = (FIELD_W as usize - 16) / 9;
-    let shown: &str = if buf.len() > visible {
-        &buf[buf.len() - visible..]
-    } else {
-        buf
-    };
-    let with_caret = format!("{shown}_");
     text::draw_line(
         display,
-        &with_caret,
+        with_caret,
         Point::new(FIELD_X + 8, FIELD_Y + 22),
         HAlign::Left,
         crate::col_text(),
@@ -358,6 +366,9 @@ fn draw_key<D>(display: &mut D, key: &PlacedKey) -> anyhow::Result<()>
 where
     D: DrawTarget<Color = Rgb565>,
 {
+    if !framebuf::band_overlaps_y(display.bounding_box(), key.y, key.h) {
+        return Ok(());
+    }
     // Control keys (anything that isn't a plain character) get the accent
     // border so they stand apart from the letter grid.
     let is_control = !matches!(key.action, KeyAction::Char(_));

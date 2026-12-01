@@ -12,6 +12,7 @@ use embedded_graphics::{
 
 use namaz_vakti_logic::language::{self, Language, Msg};
 
+use crate::framebuf::{self, BufferedDisplay};
 use crate::settings::Settings;
 use crate::text::{self, HAlign};
 use crate::{DateMode, Rgb565};
@@ -38,6 +39,9 @@ pub fn draw_gear_icon<D>(display: &mut D) -> anyhow::Result<()>
 where
     D: DrawTarget<Color = Rgb565>,
 {
+    if !framebuf::band_overlaps_y(display.bounding_box(), ICON_Y0, ICON_SIZE as u32) {
+        return Ok(());
+    }
     let color = crate::col_text();
     let stroke = PrimitiveStyle::with_stroke(color, 2);
     let fill = PrimitiveStyle::with_fill(color);
@@ -75,6 +79,9 @@ pub fn draw_back_icon<D>(display: &mut D) -> anyhow::Result<()>
 where
     D: DrawTarget<Color = Rgb565>,
 {
+    if !framebuf::band_overlaps_y(display.bounding_box(), ICON_Y0, ICON_SIZE as u32) {
+        return Ok(());
+    }
     let color = crate::col_text();
     let stroke = PrimitiveStyle::with_stroke(color, 2);
     let tip = Point::new(ICON_CX - 9, ICON_CY);
@@ -178,115 +185,103 @@ fn in_sys_box(x: i32, y: i32, x0: i32) -> bool {
 }
 
 /// Full-screen repaint of the settings screen for the current `settings`.
-pub fn draw<D>(display: &mut D, settings: &Settings) -> anyhow::Result<()>
+pub fn draw<D>(display: &mut BufferedDisplay<D>, settings: &Settings) -> anyhow::Result<()>
 where
     D: DrawTarget<Color = Rgb565>,
 {
     let lang = settings.language;
-    display
-        .clear(crate::col_bg())
-        .map_err(|_| anyhow::anyhow!("draw error"))?;
+    display.render_screen(crate::col_bg(), |fb| {
+        draw_back_icon(fb)?;
 
-    draw_back_icon(display)?;
-
-    // Title (localized, centered).
-    text::draw_line(
-        display,
-        language::text(lang, Msg::SettingsTitle),
-        Point::new(240, 24),
-        HAlign::Center,
-        crate::col_text(),
-        lang,
-        text::Size::Medium,
-    )?;
-
-    // Section headings, aligned to the option column.
-    let (heading_x, heading_align) = (BOX_X0, HAlign::Left);
-
-    text::draw_line(
-        display,
-        language::text(lang, Msg::LanguageHeading),
-        Point::new(heading_x, LANG_ROW_Y - 12),
-        heading_align,
-        crate::col_dim(),
-        lang,
-        text::Size::Small,
-    )?;
-    // Language options: each label is the language's own name (endonym).
-    for (col, opt) in Language::ALL.iter().enumerate() {
-        draw_option(
-            display,
-            box_x(col as i32),
-            LANG_ROW_Y,
-            language::language_label(*opt),
-            *opt,
-            *opt == lang,
-        )?;
-    }
-
-    text::draw_line(
-        display,
-        language::text(lang, Msg::DateHeading),
-        Point::new(heading_x, DATE_ROW_Y - 12),
-        heading_align,
-        crate::col_dim(),
-        lang,
-        text::Size::Small,
-    )?;
-    // Date options: labels localized to the active language.
-    for (col, mode) in [DateMode::Miladi, DateMode::Hijri].iter().enumerate() {
-        let msg = match mode {
-            DateMode::Miladi => Msg::DateMiladi,
-            DateMode::Hijri => Msg::DateHijri,
-        };
-        draw_option(
-            display,
-            box_x(col as i32),
-            DATE_ROW_Y,
-            language::text(lang, msg),
+        // Title (localized, centered).
+        text::draw_line(
+            fb,
+            language::text(lang, Msg::SettingsTitle),
+            Point::new(240, 24),
+            HAlign::Center,
+            crate::col_text(),
             lang,
-            *mode == settings.date_mode,
+            text::Size::Medium,
         )?;
-    }
 
-    // System actions: WiFi setup + touch recalibration. Rendered as accent
-    // buttons (never "selected") since they trigger a flow rather than toggle a
-    // stored value.
-    text::draw_line(
-        display,
-        language::text(lang, Msg::SystemHeading),
-        Point::new(heading_x, SYS_ROW_Y - 12),
-        heading_align,
-        crate::col_dim(),
-        lang,
-        text::Size::Small,
-    )?;
-    draw_action(
-        display,
-        sys_box_x(0),
-        language::text(lang, Msg::WifiMenu),
-        lang,
-    )?;
-    draw_action(
-        display,
-        sys_box_x(1),
-        language::text(lang, Msg::RecalibrateTouch),
-        lang,
-    )?;
-    draw_action(
-        display,
-        sys_box_x(2),
-        language::text(lang, Msg::AboutMenu),
-        lang,
-    )?;
-    draw_action(
-        display,
-        sys_box_x(3),
-        language::text(lang, Msg::LocationMenu),
-        lang,
-    )?;
+        // Section headings, aligned to the option column.
+        let (heading_x, heading_align) = (BOX_X0, HAlign::Left);
 
-    Ok(())
+        text::draw_line(
+            fb,
+            language::text(lang, Msg::LanguageHeading),
+            Point::new(heading_x, LANG_ROW_Y - 12),
+            heading_align,
+            crate::col_dim(),
+            lang,
+            text::Size::Small,
+        )?;
+        // Language options: each label is the language's own name (endonym).
+        for (col, opt) in Language::ALL.iter().enumerate() {
+            draw_option(
+                fb,
+                box_x(col as i32),
+                LANG_ROW_Y,
+                language::language_label(*opt),
+                *opt,
+                *opt == lang,
+            )?;
+        }
+
+        text::draw_line(
+            fb,
+            language::text(lang, Msg::DateHeading),
+            Point::new(heading_x, DATE_ROW_Y - 12),
+            heading_align,
+            crate::col_dim(),
+            lang,
+            text::Size::Small,
+        )?;
+        // Date options: labels localized to the active language.
+        for (col, mode) in [DateMode::Miladi, DateMode::Hijri].iter().enumerate() {
+            let msg = match mode {
+                DateMode::Miladi => Msg::DateMiladi,
+                DateMode::Hijri => Msg::DateHijri,
+            };
+            draw_option(
+                fb,
+                box_x(col as i32),
+                DATE_ROW_Y,
+                language::text(lang, msg),
+                lang,
+                *mode == settings.date_mode,
+            )?;
+        }
+
+        // System actions: WiFi setup + touch recalibration. Rendered as accent
+        // buttons (never "selected") since they trigger a flow rather than toggle a
+        // stored value.
+        text::draw_line(
+            fb,
+            language::text(lang, Msg::SystemHeading),
+            Point::new(heading_x, SYS_ROW_Y - 12),
+            heading_align,
+            crate::col_dim(),
+            lang,
+            text::Size::Small,
+        )?;
+        draw_action(fb, sys_box_x(0), language::text(lang, Msg::WifiMenu), lang)?;
+        draw_action(
+            fb,
+            sys_box_x(1),
+            language::text(lang, Msg::RecalibrateTouch),
+            lang,
+        )?;
+        draw_action(fb, sys_box_x(2), language::text(lang, Msg::AboutMenu), lang)?;
+        draw_action(
+            fb,
+            sys_box_x(3),
+            language::text(lang, Msg::LocationMenu),
+            lang,
+        )?;
+
+        Ok(())
+    })
 }
 
 /// Draws one wide, tappable action button (WiFi setup / recalibration). Uses
@@ -296,6 +291,9 @@ fn draw_action<D>(display: &mut D, x: i32, label: &str, lang: Language) -> anyho
 where
     D: DrawTarget<Color = Rgb565>,
 {
+    if !framebuf::band_overlaps_y(display.bounding_box(), SYS_ROW_Y, BOX_H) {
+        return Ok(());
+    }
     let border = PrimitiveStyleBuilder::new()
         .stroke_color(crate::col_accent())
         .stroke_width(1)
@@ -331,6 +329,9 @@ fn draw_option<D>(
 where
     D: DrawTarget<Color = Rgb565>,
 {
+    if !framebuf::band_overlaps_y(display.bounding_box(), y, BOX_H) {
+        return Ok(());
+    }
     let border = PrimitiveStyleBuilder::new()
         .stroke_color(if selected {
             crate::col_accent()

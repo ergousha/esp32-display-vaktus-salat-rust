@@ -60,12 +60,20 @@ pub fn draw_line<D>(
 where
     D: DrawTarget<Color = Rgb565>,
 {
+    let font = mono_font(size);
+    let top = anchor.y - font.baseline as i32;
+    let bottom = top + font.character_size.height as i32;
+    let bb = display.bounding_box();
+    if bottom <= bb.top_left.y || top >= bb.top_left.y + bb.size.height as i32 {
+        return Ok(());
+    }
+
     let a = match align {
         HAlign::Left => Alignment::Left,
         HAlign::Center => Alignment::Center,
         HAlign::Right => Alignment::Right,
     };
-    Text::with_alignment(text, anchor, MonoTextStyle::new(mono_font(size), color), a)
+    Text::with_alignment(text, anchor, MonoTextStyle::new(font, color), a)
         .draw(display)
         .map_err(|_| anyhow::anyhow!("draw error"))?;
     Ok(())

@@ -25,6 +25,7 @@ use embedded_hal::spi::SpiDevice;
 
 use namaz_vakti_logic::language::{self, Language, Msg};
 
+use crate::framebuf::{self, BufferedDisplay};
 use crate::keyboard;
 use crate::location::{self, LocationEntry, SelectedLocation};
 use crate::text::{self, HAlign};
@@ -55,7 +56,7 @@ fn row_y(index: usize) -> i32 {
 /// Implemented as an explicit level state machine rather than recursion so that
 /// "go back a level" (repeatable without limit) can never grow the task stack.
 pub fn run_setup<D, SPI>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     touch: &mut Xpt2046<SPI>,
     calibration: &Calibration,
     lang: Language,
@@ -139,7 +140,7 @@ enum LevelResult {
 /// returns `Back` (there's nothing to search). `crumb` is the breadcrumb shown
 /// alongside the search prompt.
 fn run_level<D, SPI, F>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     touch: &mut Xpt2046<SPI>,
     calibration: &Calibration,
     lang: Language,
@@ -165,7 +166,13 @@ where
 
     loop {
         let query = match keyboard::run_text_entry(
-            display, touch, calibration, lang, title, crumb, MAX_QUERY_LEN,
+            display,
+            touch,
+            calibration,
+            lang,
+            title,
+            crumb,
+            MAX_QUERY_LEN,
         )? {
             Some(q) => q,
             None => return Ok(match_to_option(LevelResult::Back)),
@@ -198,7 +205,7 @@ fn match_to_option(r: LevelResult) -> Option<LocationEntry> {
 /// Draws the filtered matches and polls until the user taps a row (→ `Picked`)
 /// or the back arrow (→ `Back`, to re-search this level).
 fn run_picker<D, SPI>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     touch: &mut Xpt2046<SPI>,
     calibration: &Calibration,
     lang: Language,
@@ -249,7 +256,7 @@ fn picker_hit(x: i32, y: i32, n: usize) -> Option<usize> {
 }
 
 fn draw_picker<D>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     lang: Language,
     matches: &[LocationEntry],
     truncated: bool,
@@ -257,43 +264,42 @@ fn draw_picker<D>(
 where
     D: DrawTarget<Color = Rgb565>,
 {
-    display
-        .clear(crate::col_bg())
-        .map_err(|_| anyhow::anyhow!("draw error"))?;
-    settings_screen::draw_back_icon(display)?;
+    display.render_screen(crate::col_bg(), |fb| {
+        settings_screen::draw_back_icon(fb)?;
 
-    if matches.is_empty() {
-        // No-results state: the back arrow re-opens the search box.
-        text::draw_line(
-            display,
-            language::text(lang, Msg::LocationNoResults),
-            Point::new(240, row_y(1) + 20),
-            HAlign::Center,
-            crate::col_dim(),
-            lang,
-            text::Size::Medium,
-        )?;
-        return Ok(());
-    }
+        if matches.is_empty() {
+            // No-results state: the back arrow re-opens the search box.
+            text::draw_line(
+                fb,
+                language::text(lang, Msg::LocationNoResults),
+                Point::new(240, row_y(1) + 20),
+                HAlign::Center,
+                crate::col_dim(),
+                lang,
+                text::Size::Medium,
+            )?;
+            return Ok(());
+        }
 
-    for (i, entry) in matches.iter().enumerate() {
-        draw_row(display, i, entry.display_name())?;
-    }
+        for (i, entry) in matches.iter().enumerate() {
+            draw_row(fb, i, entry.display_name())?;
+        }
 
-    // Note that some matches were dropped by the cap, so an absent row doesn't
-    // read as "not in the API".
-    if truncated {
-        text::draw_line(
-            display,
-            language::text(lang, Msg::LocationMore),
-            Point::new(240, row_y(matches.len()) + 16),
-            HAlign::Center,
-            crate::col_dim(),
-            lang,
-            text::Size::Small,
-        )?;
-    }
-    Ok(())
+        // Note that some matches were dropped by the cap, so an absent row doesn't
+        // read as "not in the API".
+        if truncated {
+            text::draw_line(
+                fb,
+                language::text(lang, Msg::LocationMore),
+                Point::new(240, row_y(matches.len()) + 16),
+                HAlign::Center,
+                crate::col_dim(),
+                lang,
+                text::Size::Small,
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// Draws one full-width result row. Location names come from the API in their
@@ -304,6 +310,9 @@ where
     D: DrawTarget<Color = Rgb565>,
 {
     let y = row_y(index);
+    if !framebuf::band_overlaps_y(display.bounding_box(), y, ROW_H) {
+        return Ok(());
+    }
     let border = PrimitiveStyleBuilder::new()
         .stroke_color(crate::col_dim())
         .stroke_width(1)

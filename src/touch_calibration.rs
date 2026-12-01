@@ -13,12 +13,13 @@ use std::time::{Duration, Instant};
 use embedded_graphics::{
     mono_font::{iso_8859_9::FONT_9X15, MonoTextStyle},
     prelude::*,
-    primitives::{Circle, Line, PrimitiveStyle},
+    primitives::{Circle, Line, PrimitiveStyle, Rectangle},
     text::{Alignment, Text},
 };
 use embedded_hal::spi::SpiDevice;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 
+use crate::framebuf::BufferedDisplay;
 use crate::touch::Xpt2046;
 use crate::Rgb565;
 
@@ -112,7 +113,7 @@ pub fn clear(nvs: &EspNvs<NvsDefault>) {
 /// [`RECAL_HOLD_SECS`]. Returns immediately (no delay) on a normal boot where
 /// the screen isn't being touched as this is called.
 pub fn recalibration_requested<D, SPI>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     touch: &mut Xpt2046<SPI>,
     lang: Language,
 ) -> bool
@@ -150,7 +151,7 @@ where
 /// Runs the 5-point calibration wizard to completion, returning either a
 /// verified calibration or the vendor-default fallback (see [`CalibrationOutcome`]).
 pub fn run_wizard<D, SPI>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     touch: &mut Xpt2046<SPI>,
     width: u16,
     height: u16,
@@ -260,7 +261,7 @@ where
 /// Draws one target, waits for a stable averaged tap on it (touch-down →
 /// sample → release), and returns the raw ADC reading. `None` on timeout.
 fn capture_point<D, SPI>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     touch: &mut Xpt2046<SPI>,
     target: Point,
     step: usize,
@@ -307,7 +308,7 @@ where
 /// instruction block is placed in the half of the screen opposite the target so
 /// text never sits on top of the crosshair.
 fn draw_target<D>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     target: Point,
     step: usize,
     width: u16,
@@ -316,45 +317,50 @@ fn draw_target<D>(
 ) where
     D: DrawTarget<Color = Rgb565>,
 {
-    let _ = display.clear(crate::col_bg());
-
     let text_y = if target.y * 2 < height as i32 {
         height as i32 * 3 / 4
     } else {
         height as i32 / 4
     };
     let cx = width as i32 / 2;
-
-    let _ = crate::text::draw_line(
-        display,
-        language::text(lang, Msg::CalTitle),
-        Point::new(cx, text_y - 20),
-        crate::text::HAlign::Center,
-        crate::col_text(),
-        lang,
-        crate::text::Size::Medium,
-    );
-    // Step counter stays numeric (drawn in the mono font) so it reads correctly
-    // regardless of script direction.
     let step_line = format!("{step} / 5");
-    let _ = Text::with_alignment(
-        &step_line,
-        Point::new(cx, text_y + 6),
-        MonoTextStyle::new(&FONT_9X15, crate::col_accent()),
-        Alignment::Center,
-    )
-    .draw(display);
-    let _ = crate::text::draw_line(
-        display,
-        language::text(lang, Msg::CalTapCrosshair),
-        Point::new(cx, text_y + 30),
-        crate::text::HAlign::Center,
-        crate::col_dim(),
-        lang,
-        crate::text::Size::Small,
-    );
 
-    draw_crosshair(display, target, crate::col_accent());
+    let _ = display.render_region(
+        Rectangle::new(Point::zero(), Size::new(width as u32, height as u32)),
+        crate::col_bg(),
+        |fb| {
+            let _ = crate::text::draw_line(
+                fb,
+                language::text(lang, Msg::CalTitle),
+                Point::new(cx, text_y - 20),
+                crate::text::HAlign::Center,
+                crate::col_text(),
+                lang,
+                crate::text::Size::Medium,
+            );
+            // Step counter stays numeric (drawn in the mono font) so it reads correctly
+            // regardless of script direction.
+            let _ = Text::with_alignment(
+                &step_line,
+                Point::new(cx, text_y + 6),
+                MonoTextStyle::new(&FONT_9X15, crate::col_accent()),
+                Alignment::Center,
+            )
+            .draw(fb);
+            let _ = crate::text::draw_line(
+                fb,
+                language::text(lang, Msg::CalTapCrosshair),
+                Point::new(cx, text_y + 30),
+                crate::text::HAlign::Center,
+                crate::col_dim(),
+                lang,
+                crate::text::Size::Small,
+            );
+
+            draw_crosshair(fb, target, crate::col_accent());
+            Ok(())
+        },
+    );
 }
 
 /// Draws the target crosshair: a ring with a cross through its center.
@@ -376,11 +382,11 @@ where
 }
 
 /// Visual acknowledgement drawn once a target's tap is captured.
-fn draw_captured<D>(display: &mut D, p: Point)
+fn draw_captured<D>(display: &mut BufferedDisplay<D>, p: Point)
 where
     D: DrawTarget<Color = Rgb565>,
 {
     let _ = Circle::with_center(p, 8)
         .into_styled(PrimitiveStyle::with_fill(crate::col_text()))
-        .draw(display);
+        .draw(display.inner_mut());
 }
