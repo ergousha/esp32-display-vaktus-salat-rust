@@ -21,10 +21,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use embedded_graphics::{
-    mono_font::{
-        iso_8859_9::FONT_9X18_BOLD,
-        MonoTextStyle,
-    },
+    mono_font::{iso_8859_9::FONT_9X18_BOLD, MonoTextStyle},
     prelude::*,
     primitives::{PrimitiveStyle, PrimitiveStyleBuilder, Rectangle, StrokeAlignment},
     text::{Alignment, Text},
@@ -36,7 +33,7 @@ use esp_idf_svc::{
         gpio::PinDriver,
         ledc::{config::TimerConfig as LedcTimerConfig, LedcDriver, LedcTimerDriver},
         peripherals::Peripherals,
-        spi::{config::Config as SpiConfig, SpiDeviceDriver, SpiDriver, SpiDriverConfig},
+        spi::{config::Config as SpiConfig, Dma, SpiDeviceDriver, SpiDriver, SpiDriverConfig},
         units::FromValueType,
     },
     nvs::EspDefaultNvsPartition,
@@ -53,7 +50,7 @@ use mipidsi::{
 use namaz_vakti_logic::language::{self, Language, Msg};
 use namaz_vakti_logic::zone::Zone;
 
-use framebuf::FrameBuf;
+use framebuf::BufferedDisplay;
 use prayer::DayTimes;
 use time_utils::LocalTime;
 use touch::Xpt2046;
@@ -156,19 +153,18 @@ fn zone_display_color(zone: Zone) -> Rgb565 {
 }
 
 // Big seven-segment countdown geometry ("HH:MM:SS"). Sized so all 8 glyphs fit
-// within the 480px panel with margins; a RAM framebuffer one band high
-// (`CD_DIGIT_H / CD_BANDS`, see [`framebuf::FrameBuf`]) backs it, so the box
-// flushes in `CD_BANDS` SPI transfers, cheap enough to repaint every second.
+// within the 480px panel with margins; rendered through the shared strip
+// framebuffer ([`framebuf::BufferedDisplay`]).
 const CD_DIGIT_W: u32 = 42;
 const CD_DIGIT_H: u32 = 80;
 const CD_THICK: u32 = 10;
 const CD_GAP: u32 = 10;
-/// The countdown is rendered in this many horizontal bands through one
-/// band-sized framebuffer. A full-height buffer is 342x80 px = ~55 KB in one
-/// block, the largest allocation in the firmware; with the cloud link up, the
-/// heap then had no 16.7 KB block left for an OTA download's TLS records.
-const CD_BANDS: u32 = 2;
 const CD_DIGITS_Y: i32 = 74;
+
+const BAR_X: i32 = 40;
+const BAR_Y: i32 = 190;
+const BAR_W: u32 = 400;
+const BAR_H: u32 = 10;
 
 fn main() -> anyhow::Result<()> {
     esp_idf_svc::sys::link_patches();
@@ -217,12 +213,19 @@ fn main() -> anyhow::Result<()> {
     // README.md) ---
     let dc = PinDriver::output(peripherals.pins.gpio2)?;
 
+    /// 4-byte aligned transfer buffer for `mipidsi::interface::SpiInterface`.
+    /// ESP-IDF's SPI DMA driver requires 4-byte aligned pointer and length to
+    /// transmit zero-copy without allocating a temporary bounce buffer per write.
+    #[repr(align(4))]
+    struct DmaBuf<const N: usize>([u8; N]);
+    const SPI_DMA_BUF_SIZE: usize = 8192;
+
     let spi_bus = Rc::new(SpiDriver::new(
         peripherals.spi2,
         peripherals.pins.gpio14,       // SCLK
         peripherals.pins.gpio13,       // MOSI
         Some(peripherals.pins.gpio12), // MISO (needed for touch reads)
-        &SpiDriverConfig::new(),
+        &SpiDriverConfig::new().dma(Dma::Auto(SPI_DMA_BUF_SIZE)),
     )?);
 
     // 80MHz write-only matches the board's own C/LVGL driver config
@@ -248,11 +251,11 @@ fn main() -> anyhow::Result<()> {
     )?;
     let mut touch = Xpt2046::new(touch_spi);
 
-    let mut display_buffer = [0u8; 4096];
-    let di = SpiInterface::new(spi_device, dc, &mut display_buffer);
+    let mut display_buffer = DmaBuf([0u8; SPI_DMA_BUF_SIZE]);
+    let di = SpiInterface::new(spi_device, dc, &mut display_buffer.0);
 
     let mut delay = esp_idf_svc::hal::delay::Ets;
-    let mut display = Builder::new(ST7796, di)
+    let raw_display = Builder::new(ST7796, di)
         .color_order(ColorOrder::Bgr)
         // This panel's column address order is the mirror of mipidsi's default
         // for any rotation (confirmed against the C driver's MADCTL values:
@@ -263,10 +266,8 @@ fn main() -> anyhow::Result<()> {
         })
         .init(&mut delay)
         .map_err(|e| anyhow::anyhow!("display init failed: {e:?}"))?;
+    let mut display = BufferedDisplay::new(raw_display, framebuf::STRIP_CAPACITY_PIXELS);
 
-    display
-        .clear(col_bg())
-        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     draw_status(
         &mut display,
         &[
@@ -448,13 +449,8 @@ fn main() -> anyhow::Result<()> {
     // minute to avoid needlessly repainting text every second.
     let mut last_drawn_minute: Option<i64> = None;
     // The big countdown + progress bar tick every second. Rendering goes through
-    // `clock_fb` (a RAM framebuffer flushed in one SPI transfer), which is what
-    // makes second-resolution updates fast and flicker-free.
+    // the shared strip framebuffer (`display`) to keep updates flicker-free.
     let mut last_drawn_second: Option<i64> = None;
-    // Sized to the widest countdown string so the buffer width matches exactly
-    // what `draw_big_time` renders (used for centering at flush time).
-    let clock_box_w = segdisplay::measure_big_time("00:00:00", CD_DIGIT_W, CD_THICK, CD_GAP);
-    let mut clock_fb = FrameBuf::new(clock_box_w, CD_DIGIT_H / CD_BANDS, col_bg());
 
     // The header date mode now comes from persisted settings rather than a
     // tap gesture. `press_handled` de-bounces the gear tap so one finger-down
@@ -571,10 +567,7 @@ fn main() -> anyhow::Result<()> {
                                     selected_location = new_sel;
                                     let _ = draw_status(
                                         &mut display,
-                                        &[language::text(
-                                            settings.language,
-                                            Msg::LocationSaving,
-                                        )],
+                                        &[language::text(settings.language, Msg::LocationSaving)],
                                         settings.language,
                                     );
                                     match prayer::fetch_month(&selected_location.district_id) {
@@ -707,19 +700,25 @@ fn main() -> anyhow::Result<()> {
                 .as_ref()
                 .map(|f| f.today_key != today_key)
                 .unwrap_or(true);
+            let current_minute = now_local_secs.div_euclid(60);
 
             if day_changed {
-                draw_static_frame(
+                draw_full_dashboard(
                     &mut display,
+                    &local,
                     today_row,
+                    settings.date_mode,
+                    next_entry.label,
                     next_today_label,
                     current_today_label,
                     current_color,
+                    &selected_location.header_label(),
                     settings.language,
+                    remaining,
+                    progress,
                 )?;
-                // Force the header and clock/countdown to repaint too.
-                last_drawn_minute = None;
-                last_drawn_second = None;
+                last_drawn_minute = Some(current_minute);
+                last_drawn_second = Some(now_local_secs);
             } else {
                 let prev = frame_state.as_ref().unwrap();
                 if prev.next_today_label != next_today_label
@@ -738,28 +737,28 @@ fn main() -> anyhow::Result<()> {
                         settings.language,
                     )?;
                 }
-            }
 
-            // Header + next-vakit label: minute cadence (nothing here changes
-            // more often than once a minute).
-            let current_minute = now_local_secs.div_euclid(60);
-            if last_drawn_minute != Some(current_minute) {
-                draw_header(
-                    &mut display,
-                    &local,
-                    today_row,
-                    settings.date_mode,
-                    next_entry.label,
-                    &selected_location.header_label(),
-                    settings.language,
-                )?;
-                last_drawn_minute = Some(current_minute);
-            }
+                // Header + next-vakit label: minute cadence (nothing here changes
+                // more often than once a minute).
+                if last_drawn_minute != Some(current_minute) {
+                    draw_header(
+                        &mut display,
+                        &local,
+                        today_row,
+                        settings.date_mode,
+                        next_entry.label,
+                        &selected_location.header_label(),
+                        settings.language,
+                    )?;
+                    last_drawn_minute = Some(current_minute);
+                }
 
-            // Big countdown + progress bar: second cadence via the framebuffer.
-            if last_drawn_second != Some(now_local_secs) {
-                draw_countdown(&mut display, &mut clock_fb, remaining, progress)?;
-                last_drawn_second = Some(now_local_secs);
+                // Big countdown + progress bar: second cadence via the shared
+                // strip framebuffer.
+                if last_drawn_second != Some(now_local_secs) {
+                    draw_countdown(&mut display, remaining, progress)?;
+                    last_drawn_second = Some(now_local_secs);
+                }
             }
 
             frame_state = Some(FrameState {
@@ -820,7 +819,7 @@ fn build_timeline(days_data: &[DayTimes], local: &LocalTime) -> Vec<TimelineEntr
 }
 
 fn fetch_with_retry<D>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     attempts: u32,
     lang: Language,
     district_id: &str,
@@ -903,7 +902,7 @@ fn connect_once(
 /// surfaced by the blocking API (a wrong password and an unreachable AP both
 /// present as a timeout), so a generic failure message is shown.
 fn try_connect<D>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     wifi: &mut BlockingWifi<EspWifi<'static>>,
     creds: &WifiCredentials,
     lang: Language,
@@ -949,7 +948,7 @@ where
 /// try without a reboot. Used at boot when there are no working saved
 /// credentials.
 fn provision_and_connect<D, SPI>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     touch: &mut Xpt2046<SPI>,
     calibration: &touch_calibration::Calibration,
     wifi: &mut BlockingWifi<EspWifi<'static>>,
@@ -1028,7 +1027,7 @@ enum SettingsExit {
 /// and re-rendered so the whole screen reflects the new choice; tapping a
 /// system action returns the matching [`SettingsExit`] for the caller to run.
 fn run_settings_screen<D, SPI>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     touch: &mut Xpt2046<SPI>,
     calibration: &touch_calibration::Calibration,
     settings_nvs: &esp_idf_svc::nvs::EspNvs<esp_idf_svc::nvs::NvsDefault>,
@@ -1059,9 +1058,7 @@ where
                             return Ok(SettingsExit::Recalibrate)
                         }
                         Some(settings_screen::Hit::About) => return Ok(SettingsExit::About),
-                        Some(settings_screen::Hit::Location) => {
-                            return Ok(SettingsExit::Location)
-                        }
+                        Some(settings_screen::Hit::Location) => return Ok(SettingsExit::Location),
                         Some(settings_screen::Hit::Language(l)) => {
                             settings.language = l;
                             settings::save_language(settings_nvs, l);
@@ -1083,27 +1080,30 @@ where
     }
 }
 
-fn draw_status<D>(display: &mut D, lines: &[&str], lang: Language) -> anyhow::Result<()>
+fn draw_status<D>(
+    display: &mut BufferedDisplay<D>,
+    lines: &[&str],
+    lang: Language,
+) -> anyhow::Result<()>
 where
     D: DrawTarget<Color = Rgb565>,
 {
-    display
-        .clear(col_bg())
-        .map_err(|_| anyhow::anyhow!("draw error"))?;
-    let mut y = 150 - (lines.len() as i32 - 1) * 12;
-    for line in lines {
-        text::draw_line(
-            display,
-            line,
-            Point::new(240, y),
-            text::HAlign::Center,
-            col_text(),
-            lang,
-            text::Size::Medium,
-        )?;
-        y += 26;
-    }
-    Ok(())
+    display.render_screen(col_bg(), |fb| {
+        let mut y = 150 - (lines.len() as i32 - 1) * 12;
+        for line in lines {
+            text::draw_line(
+                fb,
+                line,
+                Point::new(240, y),
+                text::HAlign::Center,
+                col_text(),
+                lang,
+                text::Size::Medium,
+            )?;
+            y += 26;
+        }
+        Ok(())
+    })
 }
 
 const CARD_MARGIN: i32 = 4;
@@ -1142,38 +1142,140 @@ fn card_state_for(
     }
 }
 
-/// Draws everything that only changes once a day (or on the very first frame):
-/// the header separator line and all 5 vakit cards in their correct initial
-/// highlight state. This is the only place that clears the *whole* panel.
-fn draw_static_frame<D>(
-    display: &mut D,
+fn format_countdown(remaining_secs: i64) -> String {
+    let total = remaining_secs.max(0);
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn format_header_str(
+    local: &LocalTime,
     today: Option<&DayTimes>,
+    date_mode: DateMode,
+    city: &str,
+    lang: Language,
+) -> String {
+    let date_part = match (date_mode, today) {
+        (DateMode::Hijri, Some(t)) => format!("{} (H)", t.hijri_date),
+        _ => format!("{:02}.{:02}.{}", local.day, local.month, local.year),
+    };
+    let weekday = localize_weekday(local.weekday_name(), lang);
+    format!(
+        "{city}   {date_part}   {weekday}   {:02}:{:02}",
+        local.hour, local.minute
+    )
+}
+
+fn format_next_line(next_label: &str, lang: Language) -> String {
+    format!(
+        "{} {}",
+        language::text(lang, Msg::NextPrayer),
+        localize_prayer(next_label, lang)
+    )
+}
+
+fn draw_header_bar<D>(display: &mut D, header_str: &str, lang: Language) -> anyhow::Result<()>
+where
+    D: DrawTarget<Color = Rgb565>,
+{
+    text::draw_line(
+        display,
+        header_str,
+        Point::new(10, 20),
+        text::HAlign::Left,
+        col_dim(),
+        lang,
+        text::Size::Small,
+    )?;
+    settings_screen::draw_gear_icon(display)
+}
+
+fn draw_next_label<D>(display: &mut D, next_line: &str, lang: Language) -> anyhow::Result<()>
+where
+    D: DrawTarget<Color = Rgb565>,
+{
+    text::draw_line(
+        display,
+        next_line,
+        Point::new(240, 58),
+        text::HAlign::Center,
+        col_accent(),
+        lang,
+        text::Size::Medium,
+    )
+}
+
+/// Full-screen strip-buffered repaint of the entire dashboard (header,
+/// separator, next-prayer label, countdown, progress bar, and all 5 vakit
+/// cards) in one top-to-bottom pass.
+#[allow(clippy::too_many_arguments)]
+fn draw_full_dashboard<D>(
+    display: &mut BufferedDisplay<D>,
+    local: &LocalTime,
+    today: Option<&DayTimes>,
+    date_mode: DateMode,
+    next_label: &str,
     next_today_label: Option<&str>,
     current_today_label: Option<&str>,
     current_color: Option<Rgb565>,
+    city: &str,
     lang: Language,
+    remaining_secs: i64,
+    progress: Option<f32>,
 ) -> anyhow::Result<()>
 where
     D: DrawTarget<Color = Rgb565>,
 {
-    display
-        .clear(col_bg())
-        .map_err(|_| anyhow::anyhow!("draw error"))?;
+    let header_str = format_header_str(local, today, date_mode, city, lang);
+    let next_line = format_next_line(next_label, lang);
+    let countdown = format_countdown(remaining_secs);
+    let clock_box_w = segdisplay::measure_big_time(&countdown, CD_DIGIT_W, CD_THICK, CD_GAP);
+    let start_x = 240 - (clock_box_w as i32) / 2;
 
-    Rectangle::new(Point::new(0, 32), Size::new(480, 1))
-        .into_styled(PrimitiveStyle::with_fill(col_dim()))
-        .draw(display)
-        .map_err(|_| anyhow::anyhow!("draw error"))?;
-
-    if let Some(today) = today {
-        for i in 0..5 {
-            let name = today.prayers()[i].0;
-            let state = card_state_for(name, next_today_label, current_today_label, current_color);
-            draw_card(display, today, i, state, lang)?;
+    display.render_screen(col_bg(), |fb| {
+        let bb = fb.bounding_box();
+        if framebuf::band_overlaps_y(bb, 0, 30) {
+            draw_header_bar(fb, &header_str, lang)?;
         }
-    }
-
-    Ok(())
+        if framebuf::band_overlaps_y(bb, 32, 1) {
+            Rectangle::new(Point::new(0, 32), Size::new(480, 1))
+                .into_styled(PrimitiveStyle::with_fill(col_dim()))
+                .draw(fb)
+                .map_err(|_| anyhow::anyhow!("draw error"))?;
+        }
+        if framebuf::band_overlaps_y(bb, 40, 24) {
+            draw_next_label(fb, &next_line, lang)?;
+        }
+        if framebuf::band_overlaps_y(bb, CD_DIGITS_Y, CD_DIGIT_H) {
+            segdisplay::draw_big_time(
+                fb,
+                Point::new(start_x, CD_DIGITS_Y),
+                CD_DIGIT_W,
+                CD_DIGIT_H,
+                CD_THICK,
+                CD_GAP,
+                &countdown,
+                col_text(),
+            )
+            .map_err(|_| anyhow::anyhow!("draw error"))?;
+        }
+        if framebuf::band_overlaps_y(bb, BAR_Y, BAR_H) {
+            draw_progress_bar(fb, progress)?;
+        }
+        if let Some(today) = today {
+            if framebuf::band_overlaps_y(bb, CARD_Y, CARD_H) {
+                for i in 0..5 {
+                    let name = today.prayers()[i].0;
+                    let state =
+                        card_state_for(name, next_today_label, current_today_label, current_color);
+                    draw_card_contents(fb, today, i, state, lang)?;
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Redraws only the cards whose [`CardState`] changed since the last frame —
@@ -1182,7 +1284,7 @@ where
 /// progress-bar zone boundary (green → orange → red).
 #[allow(clippy::too_many_arguments)]
 fn update_cards<D>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     today: Option<&DayTimes>,
     old_next: Option<&str>,
     old_current: Option<&str>,
@@ -1202,13 +1304,18 @@ where
         let old_state = card_state_for(name, old_next, old_current, old_color);
         let new_state = card_state_for(name, new_next, new_current, new_color);
         if old_state != new_state {
-            draw_card(display, today, i, new_state, lang)?;
+            let x = CARD_MARGIN + i as i32 * (CARD_W as i32 + CARD_GAP);
+            display.render_region(
+                Rectangle::new(Point::new(x, CARD_Y), Size::new(CARD_W, CARD_H)),
+                col_bg(),
+                |fb| draw_card_contents(fb, today, i, new_state, lang),
+            )?;
         }
     }
     Ok(())
 }
 
-fn draw_card<D>(
+fn draw_card_contents<D>(
     display: &mut D,
     today: &DayTimes,
     index: usize,
@@ -1237,7 +1344,6 @@ where
         .stroke_color(border_color)
         .stroke_width(stroke_width)
         .stroke_alignment(StrokeAlignment::Inside)
-        .fill_color(col_bg())
         .build();
     Rectangle::new(Point::new(x, CARD_Y), Size::new(CARD_W, CARD_H))
         .into_styled(border_style)
@@ -1269,13 +1375,11 @@ where
 }
 
 /// Draws the minute-cadence dynamic regions: the header line (city/date/
-/// weekday/wall clock) and the "next vakit" label. Each region clears only its
-/// own small bounding box first instead of the whole panel, which is what made
-/// the previous full-screen redraw visibly flicker. The per-second countdown
-/// and progress bar are drawn separately by [`draw_countdown`].
+/// weekday/wall clock) and the "next vakit" label, each composited through the
+/// shared strip framebuffer.
 #[allow(clippy::too_many_arguments)]
 fn draw_header<D>(
-    display: &mut D,
+    display: &mut BufferedDisplay<D>,
     local: &LocalTime,
     today: Option<&DayTimes>,
     date_mode: DateMode,
@@ -1286,147 +1390,110 @@ fn draw_header<D>(
 where
     D: DrawTarget<Color = Rgb565>,
 {
-    // Header: city, date (Miladi or Hijri, chosen in settings), weekday, clock.
-    let date_part = match (date_mode, today) {
-        (DateMode::Hijri, Some(t)) => format!("{} (H)", t.hijri_date),
-        _ => format!("{:02}.{:02}.{}", local.day, local.month, local.year),
-    };
-    Rectangle::new(Point::new(0, 0), Size::new(480, 30))
-        .into_styled(PrimitiveStyle::with_fill(col_bg()))
-        .draw(display)
-        .map_err(|_| anyhow::anyhow!("draw error"))?;
-    let weekday = localize_weekday(local.weekday_name(), lang);
-    let header_str = format!(
-        "{city}   {date_part}   {weekday}   {:02}:{:02}",
-        local.hour, local.minute
-    );
-    text::draw_line(
-        display,
-        &header_str,
-        Point::new(10, 20),
-        text::HAlign::Left,
-        col_dim(),
-        lang,
-        text::Size::Small,
+    let header_str = format_header_str(local, today, date_mode, city, lang);
+    display.render_region(
+        Rectangle::new(Point::new(0, 0), Size::new(480, 30)),
+        col_bg(),
+        |fb| draw_header_bar(fb, &header_str, lang),
     )?;
-    // Gear icon lives in the header band and must be repainted after the header
-    // clears its region each minute.
-    settings_screen::draw_gear_icon(display)?;
 
-    // Next-vakit label (localized prefix + localized prayer name).
-    let next_line = format!(
-        "{} {}",
-        language::text(lang, Msg::NextPrayer),
-        localize_prayer(next_label, lang)
-    );
-    Rectangle::new(Point::new(0, 40), Size::new(480, 22))
-        .into_styled(PrimitiveStyle::with_fill(col_bg()))
-        .draw(display)
-        .map_err(|_| anyhow::anyhow!("draw error"))?;
-    text::draw_line(
-        display,
-        &next_line,
-        Point::new(240, 58),
-        text::HAlign::Center,
-        col_accent(),
-        lang,
-        text::Size::Medium,
+    let next_line = format_next_line(next_label, lang);
+    display.render_region(
+        Rectangle::new(Point::new(0, 40), Size::new(480, 24)),
+        col_bg(),
+        |fb| draw_next_label(fb, &next_line, lang),
     )?;
 
     Ok(())
 }
 
 /// Draws the per-second dynamic regions: the big seven-segment countdown
-/// ("HH:MM:SS") and the progress bar.
-///
-/// The countdown is rendered into `fb` (a RAM framebuffer) and flushed to the
-/// panel in a single SPI transfer. Batching the per-segment rectangle draws
-/// behind that buffer is what lets this run every second without the lag or
-/// flicker a live clear-then-redraw of the clock box would cause — so unlike
-/// the old minute-resolution display, seconds are now shown.
+/// ("HH:MM:SS") and the progress bar, both composited through the shared strip
+/// framebuffer.
 fn draw_countdown<D>(
-    display: &mut D,
-    fb: &mut FrameBuf,
+    display: &mut BufferedDisplay<D>,
     remaining_secs: i64,
     progress: Option<f32>,
 ) -> anyhow::Result<()>
 where
     D: DrawTarget<Color = Rgb565>,
 {
-    let total = remaining_secs.max(0);
-    let h = total / 3600;
-    let m = (total % 3600) / 60;
-    let s = total % 60;
-    let countdown = format!("{h:02}:{m:02}:{s:02}");
+    let countdown = format_countdown(remaining_secs);
+    let clock_box_w = segdisplay::measure_big_time(&countdown, CD_DIGIT_W, CD_THICK, CD_GAP);
+    let start_x = 240 - (clock_box_w as i32) / 2;
 
-    // Render the seven-segment glyphs into the RAM framebuffer (no SPI traffic),
-    // clearing last frame's segments first, then push it to the panel in one
-    // batched transfer. The buffer holds one horizontal band of the clock box
-    // (CD_BANDS): each band draws the whole countdown shifted up by the band's
-    // offset, the buffer clips what falls outside, and the band is flushed to
-    // its place. Drawing is in buffer-local coordinates, so the digits start at
-    // x=0 and the buffer's width equals the drawn width.
-    let start_x = 240 - (fb.width() as i32) / 2;
-    for band in 0..CD_BANDS {
-        let band_y = (band * fb.height()) as i32;
-        fb.clear_fill(col_bg());
-        segdisplay::draw_big_time(
-            fb,
-            Point::new(0, -band_y),
-            CD_DIGIT_W,
-            CD_DIGIT_H,
-            CD_THICK,
-            CD_GAP,
-            &countdown,
-            col_text(),
-        )
-        .map_err(|_| anyhow::anyhow!("draw error"))?;
-        fb.flush(display, Point::new(start_x, CD_DIGITS_Y + band_y))
+    display.render_region(
+        Rectangle::new(
+            Point::new(start_x, CD_DIGITS_Y),
+            Size::new(clock_box_w, CD_DIGIT_H),
+        ),
+        col_bg(),
+        |fb| {
+            segdisplay::draw_big_time(
+                fb,
+                Point::new(start_x, CD_DIGITS_Y),
+                CD_DIGIT_W,
+                CD_DIGIT_H,
+                CD_THICK,
+                CD_GAP,
+                &countdown,
+                col_text(),
+            )
             .map_err(|_| anyhow::anyhow!("draw error"))?;
-    }
+            Ok(())
+        },
+    )?;
 
+    display.render_region(
+        Rectangle::new(Point::new(BAR_X, BAR_Y), Size::new(BAR_W, BAR_H)),
+        col_bg(),
+        |fb| draw_progress_bar(fb, progress),
+    )?;
+
+    Ok(())
+}
+
+fn draw_progress_bar<D>(display: &mut D, progress: Option<f32>) -> anyhow::Result<()>
+where
+    D: DrawTarget<Color = Rgb565>,
+{
     // Progress bar (Fıkh-driven remaining time). Three static, equal-width color
     // zones from left to right — Fazilet (green), Cevaz (orange), Kerahet (red).
     // As the interval elapses the bar erases from the left: consumed pixels
-    // revert to the background color, so only the *remaining* time stays colored.
-    let bar_x = 40;
-    let bar_y = 190;
-    let bar_w = 400u32;
-    let bar_h = 10u32;
-    let zone_w = bar_w / 3;
+    // revert to the faint track color, so only the *remaining* time stays colored.
+    let zone_w = BAR_W / 3;
     // The last zone absorbs the rounding remainder so the zones span the full bar.
     let zones = [
-        (bar_x, zone_w, col_zone_fazilet()),
-        (bar_x + zone_w as i32, zone_w, col_zone_cevaz()),
-        (bar_x + 2 * zone_w as i32, bar_w - 2 * zone_w, col_zone_kerahet()),
+        (BAR_X, zone_w, col_zone_fazilet()),
+        (BAR_X + zone_w as i32, zone_w, col_zone_cevaz()),
+        (
+            BAR_X + 2 * zone_w as i32,
+            BAR_W - 2 * zone_w,
+            col_zone_kerahet(),
+        ),
     ];
     let consumed = progress
-        .map(|p| (p.clamp(0.0, 1.0) * bar_w as f32) as u32)
+        .map(|p| (p.clamp(0.0, 1.0) * BAR_W as f32) as u32)
         .unwrap_or(0);
-    // Paint the consumed (elapsed) portion on the left with the faint track
-    // color, so the whole bar's silhouette stays visible instead of blending
-    // into the background.
     if consumed > 0 {
-        Rectangle::new(Point::new(bar_x, bar_y), Size::new(consumed, bar_h))
+        Rectangle::new(Point::new(BAR_X, BAR_Y), Size::new(consumed, BAR_H))
             .into_styled(PrimitiveStyle::with_fill(col_track()))
             .draw(display)
             .map_err(|_| anyhow::anyhow!("draw error"))?;
     }
-    // Paint the visible slice of each zone that lies past the erased region.
-    let fill_start = bar_x + consumed as i32;
+    let fill_start = BAR_X + consumed as i32;
     for (zx, zw, color) in zones {
         let zone_end = zx + zw as i32;
         let vis_start = zx.max(fill_start);
         if vis_start < zone_end {
             Rectangle::new(
-                Point::new(vis_start, bar_y),
-                Size::new((zone_end - vis_start) as u32, bar_h),
+                Point::new(vis_start, BAR_Y),
+                Size::new((zone_end - vis_start) as u32, BAR_H),
             )
             .into_styled(PrimitiveStyle::with_fill(color))
             .draw(display)
             .map_err(|_| anyhow::anyhow!("draw error"))?;
         }
     }
-
     Ok(())
 }

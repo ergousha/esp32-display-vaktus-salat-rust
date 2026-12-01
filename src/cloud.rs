@@ -77,6 +77,11 @@ fn report(session: &Session, nvs: &EspDefaultNvsPartition) {
     let language = crate::settings::open(nvs.clone())
         .map(|n| crate::settings::load(&n).language)
         .unwrap_or_default();
+    let free_heap = unsafe { esp_idf_svc::sys::esp_get_free_heap_size() };
+    let largest_block = unsafe {
+        esp_idf_svc::sys::heap_caps_get_largest_free_block(esp_idf_svc::sys::MALLOC_CAP_8BIT)
+    };
+    log::info!("cloud: heap free={free_heap} B, largest_8bit_block={largest_block} B");
     let report = wire::Report {
         product: crate::PLATFORM.id,
         fw: crate::PLATFORM.fw_version.into(),
@@ -92,7 +97,7 @@ fn report(session: &Session, nvs: &EspDefaultNvsPartition) {
             Language::English => "en",
             Language::Nederlands => "nl",
         },
-        free_heap: unsafe { esp_idf_svc::sys::esp_get_free_heap_size() },
+        free_heap,
     };
     if let Err(e) = session.publish(
         &wire::shadow_update_topic(session.thing_name()),
