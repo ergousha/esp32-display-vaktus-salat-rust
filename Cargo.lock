@@ -460,7 +460,7 @@ dependencies = [
 [[package]]
 name = "device-core"
 version = "0.1.0"
-source = "git+https://github.com/ergousha/iot-device-sdk?rev=8db735e839d9d16a7d7ce3dca37f827039b0a0f9#8db735e839d9d16a7d7ce3dca37f827039b0a0f9"
+source = "git+https://github.com/ergousha/iot-device-sdk?rev=2347097f8c52ad5acf68d2b3768890b412411df1#2347097f8c52ad5acf68d2b3768890b412411df1"
 dependencies = [
  "base64",
  "serde",
@@ -471,7 +471,7 @@ dependencies = [
 [[package]]
 name = "device-sdk"
 version = "0.1.0"
-source = "git+https://github.com/ergousha/iot-device-sdk?rev=8db735e839d9d16a7d7ce3dca37f827039b0a0f9#8db735e839d9d16a7d7ce3dca37f827039b0a0f9"
+source = "git+https://github.com/ergousha/iot-device-sdk?rev=2347097f8c52ad5acf68d2b3768890b412411df1#2347097f8c52ad5acf68d2b3768890b412411df1"
 dependencies = [
  "anyhow",
  "device-core",
@@ -1092,7 +1092,7 @@ dependencies = [
 [[package]]
 name = "iot-jobs"
 version = "0.4.0"
-source = "git+https://github.com/ergousha/iot-device-sdk?rev=8db735e839d9d16a7d7ce3dca37f827039b0a0f9#8db735e839d9d16a7d7ce3dca37f827039b0a0f9"
+source = "git+https://github.com/ergousha/iot-device-sdk?rev=2347097f8c52ad5acf68d2b3768890b412411df1#2347097f8c52ad5acf68d2b3768890b412411df1"
 dependencies = [
  "base64",
  "esp-idf-sys",
@@ -1357,7 +1357,7 @@ dependencies = [
 [[package]]
 name = "platform-build"
 version = "0.1.0"
-source = "git+https://github.com/ergousha/iot-device-sdk?rev=8db735e839d9d16a7d7ce3dca37f827039b0a0f9#8db735e839d9d16a7d7ce3dca37f827039b0a0f9"
+source = "git+https://github.com/ergousha/iot-device-sdk?rev=2347097f8c52ad5acf68d2b3768890b412411df1#2347097f8c52ad5acf68d2b3768890b412411df1"
 dependencies = [
  "device-core",
  "embuild",
