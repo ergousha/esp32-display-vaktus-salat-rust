@@ -9,9 +9,13 @@ use crate::time_utils::{
 };
 
 /// Wire format version for [`PrayerPack`].
-pub const PRAYER_PACK_VERSION: u8 = 1;
+///
+/// v2 adds `Gunes` (sunrise) to each compact [`PrayerDayRow`] for Planetary
+/// Hours calculation.
+pub const PRAYER_PACK_VERSION: u8 = 2;
 
-/// One day's five prayer times plus Gregorian/Hijri dates and UTC offset.
+/// One day's five prayer times plus sunrise (`Gunes`), Gregorian/Hijri dates,
+/// and UTC offset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DayTimes {
     #[serde(rename = "MiladiTarihKisa")]
@@ -22,6 +26,10 @@ pub struct DayTimes {
     pub hijri_date: String,
     #[serde(rename = "Imsak")]
     pub imsak: String,
+    /// Sunrise (`Gunes`, `"HH:MM"`) used to compute Planetary Hours. Excluded
+    /// from the 5 daily prayer cards.
+    #[serde(rename = "Gunes", default)]
+    pub gunes: String,
     #[serde(rename = "Ogle")]
     pub ogle: String,
     #[serde(rename = "Ikindi")]
@@ -36,7 +44,7 @@ pub struct DayTimes {
 }
 
 /// The 5 daily prayers in order, as `(label, "HH:MM")` pairs. Sunrise (`Gunes`)
-/// is deliberately excluded since it isn't one of the 5 prayers.
+/// is excluded from the 5 prayer cards and exposed via [`DayTimes::sunrise_seconds`].
 impl DayTimes {
     pub fn prayers(&self) -> [(&'static str, &str); 5] {
         [
@@ -52,12 +60,23 @@ impl DayTimes {
         self.prayers()
             .map(|(name, hhmm)| (name, parse_hhmm_to_seconds(hhmm).unwrap_or(0)))
     }
+
+    /// Parses `Gunes` (sunrise) into seconds since local midnight.
+    pub fn sunrise_seconds(&self) -> Option<u32> {
+        parse_hhmm_to_seconds(&self.gunes)
+    }
+
+    /// Parses `Aksam` (sunset) into seconds since local midnight.
+    pub fn sunset_seconds(&self) -> Option<u32> {
+        parse_hhmm_to_seconds(&self.aksam)
+    }
 }
 
 /// Compact positional row inside [`PrayerPack::d`]:
-/// `[MiladiTarihKisa, HicriTarihKisa, Imsak, Ogle, Ikindi, Aksam, Yatsi, tz_offset_min]`.
+/// `[MiladiTarihKisa, HicriTarihKisa, Imsak, Gunes, Ogle, Ikindi, Aksam, Yatsi, tz_offset_min]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrayerDayRow(
+    pub String,
     pub String,
     pub String,
     pub String,
@@ -74,6 +93,7 @@ impl From<&DayTimes> for PrayerDayRow {
             d.date.clone(),
             d.hijri_date.clone(),
             d.imsak.clone(),
+            d.gunes.clone(),
             d.ogle.clone(),
             d.ikindi.clone(),
             d.aksam.clone(),
@@ -89,11 +109,12 @@ impl From<&PrayerDayRow> for DayTimes {
             date: r.0.clone(),
             hijri_date: r.1.clone(),
             imsak: r.2.clone(),
-            ogle: r.3.clone(),
-            ikindi: r.4.clone(),
-            aksam: r.5.clone(),
-            yatsi: r.6.clone(),
-            tz_offset_min: r.7,
+            gunes: r.3.clone(),
+            ogle: r.4.clone(),
+            ikindi: r.5.clone(),
+            aksam: r.6.clone(),
+            yatsi: r.7.clone(),
+            tz_offset_min: r.8,
         }
     }
 }
@@ -204,6 +225,7 @@ mod tests {
             date: "06.07.2024".to_string(),
             hijri_date: "30.12.1445".to_string(),
             imsak: "03:15".to_string(),
+            gunes: "05:31".to_string(),
             ogle: "13:25".to_string(),
             ikindi: "17:10".to_string(),
             aksam: "21:45".to_string(),
@@ -243,6 +265,7 @@ mod tests {
                 date: format_date_key(y, m, d),
                 hijri_date: format!("{}.6.1448", (i % 29) + 1),
                 imsak: "06:33".into(),
+                gunes: "08:37".into(),
                 ogle: "12:39".into(),
                 ikindi: "14:16".into(),
                 aksam: "16:35".into(),
@@ -268,12 +291,12 @@ mod tests {
     #[test]
     fn prayer_pack_deserializes_wire_payload_and_error_payload() {
         let ok_json = r#"{
-            "v": 1,
+            "v": 2,
             "id": "13877",
             "valid_from": "2026-12-09",
             "valid_until": "2027-01-09",
             "d": [
-                ["09.12.2026", "30.6.1448", "06:33", "12:39", "14:16", "16:35", "18:21", 60]
+                ["09.12.2026", "30.6.1448", "06:33", "08:37", "12:39", "14:16", "16:35", "18:21", 60]
             ]
         }"#;
         let pack: PrayerPack = serde_json::from_str(ok_json).unwrap();
@@ -281,9 +304,10 @@ mod tests {
         let days = pack.to_day_times();
         assert_eq!(days.len(), 1);
         assert_eq!(days[0].date, "09.12.2026");
+        assert_eq!(days[0].gunes, "08:37");
         assert_eq!(days[0].tz_offset_min, 60);
 
-        let err_json = r#"{"v": 1, "id": "13877", "error": "upstream_unavailable"}"#;
+        let err_json = r#"{"v": 2, "id": "13877", "error": "upstream_unavailable"}"#;
         let err_pack: PrayerPack = serde_json::from_str(err_json).unwrap();
         assert!(!err_pack.is_valid_data());
         assert_eq!(err_pack.error.as_deref(), Some("upstream_unavailable"));

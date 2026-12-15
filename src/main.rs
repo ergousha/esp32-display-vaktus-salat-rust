@@ -5,6 +5,7 @@ mod framebuf;
 mod keyboard;
 mod location;
 mod location_setup;
+mod planetary_screen;
 mod prayer;
 mod rgb_led;
 mod segdisplay;
@@ -49,6 +50,7 @@ use mipidsi::{
 
 use namaz_vakti_logic::cloud::{DateMode, LocalDirty};
 use namaz_vakti_logic::language::{self, Language, Msg};
+use namaz_vakti_logic::planetary_hours;
 use namaz_vakti_logic::zone::Zone;
 
 use cloud::CloudToUi;
@@ -144,6 +146,16 @@ const BAR_X: i32 = 40;
 const BAR_Y: i32 = 190;
 const BAR_W: u32 = 400;
 const BAR_H: u32 = 10;
+
+/// Active dashboard view rotated automatically every [`VIEW_ROTATE_INTERVAL`]
+/// or immediately when the user taps anywhere outside the settings icon.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DashboardView {
+    PrayerTimes,
+    PlanetaryHours,
+}
+
+const VIEW_ROTATE_INTERVAL: Duration = Duration::from_secs(10);
 
 fn main() -> anyhow::Result<()> {
     esp_idf_svc::sys::link_patches();
@@ -415,6 +427,11 @@ fn main() -> anyhow::Result<()> {
     // The big countdown + progress bar tick every second. Rendering goes through
     // the shared strip framebuffer (`display`) to keep updates flicker-free.
     let mut last_drawn_second: Option<i64> = None;
+    // The Planetary Hours screen has no ticking seconds and repaints once per
+    // minute (or immediately when rotated into view).
+    let mut active_view = DashboardView::PrayerTimes;
+    let mut last_view_switch = Instant::now();
+    let mut last_planetary_minute: Option<i64> = None;
 
     // The header date mode now comes from persisted settings rather than a
     // tap gesture. `press_handled` de-bounces the gear tap so one finger-down
@@ -464,6 +481,7 @@ fn main() -> anyhow::Result<()> {
                             status_screen = None;
                             last_drawn_minute = None;
                             last_drawn_second = None;
+                            last_planetary_minute = None;
                             cloud.report_state(None);
                         } else if pack.id == selected_location.district_id {
                             if prayer_pack.as_ref() == Some(&pack) {
@@ -485,6 +503,7 @@ fn main() -> anyhow::Result<()> {
                                 status_screen = None;
                                 last_drawn_minute = None;
                                 last_drawn_second = None;
+                                last_planetary_minute = None;
                                 cloud.report_state(None);
                             }
                         } else {
@@ -544,6 +563,7 @@ fn main() -> anyhow::Result<()> {
                         status_screen = None;
                         last_drawn_minute = None;
                         last_drawn_second = None;
+                        last_planetary_minute = None;
                     }
                     if !applied.errors.is_empty() {
                         let err = applied.errors.join(",");
@@ -571,10 +591,10 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        // Touch is polled every iteration (fast) so the gear tap feels
-        // responsive; the heavier clock/refresh logic below only runs once
-        // a second. Touch on the dashboard is used solely to hit-test the gear
-        // icon — tapping elsewhere does nothing.
+        // Touch is polled every iteration (fast) so taps feel responsive; the
+        // heavier clock/refresh logic below only runs once a second. Tapping
+        // the top-right gear icon opens Settings; tapping anywhere else on the
+        // dashboard toggles between Prayer Times and Planetary Hours.
         match touch.sample_position() {
             Ok(Some((x_raw, y_raw))) => {
                 if !press_handled {
@@ -754,11 +774,50 @@ fn main() -> anyhow::Result<()> {
                         status_screen = None;
                         last_drawn_minute = None;
                         last_drawn_second = None;
+                        last_planetary_minute = None;
+                        last_view_switch = Instant::now();
+                        last_tick = Instant::now() - Duration::from_secs(1);
+                    } else if status_screen.is_none()
+                        && !days_data.is_empty()
+                        && planetary_hours::compute_planetary_hours(&days_data, now_epoch())
+                            .is_some()
+                    {
+                        active_view = match active_view {
+                            DashboardView::PrayerTimes => DashboardView::PlanetaryHours,
+                            DashboardView::PlanetaryHours => DashboardView::PrayerTimes,
+                        };
+                        last_view_switch = Instant::now();
+                        frame_state = None;
+                        last_drawn_minute = None;
+                        last_drawn_second = None;
+                        last_planetary_minute = None;
+                        last_tick = Instant::now() - Duration::from_secs(1);
                     }
                 }
             }
             Ok(None) => press_handled = false,
             Err(e) => log::warn!("Touch read failed: {e:?}"),
+        }
+
+        if status_screen.is_none()
+            && !days_data.is_empty()
+            && last_view_switch.elapsed() >= VIEW_ROTATE_INTERVAL
+        {
+            last_view_switch = Instant::now();
+            let can_show_planetary =
+                planetary_hours::compute_planetary_hours(&days_data, now_epoch()).is_some();
+            let next_view = match active_view {
+                DashboardView::PrayerTimes if can_show_planetary => DashboardView::PlanetaryHours,
+                _ => DashboardView::PrayerTimes,
+            };
+            if next_view != active_view {
+                active_view = next_view;
+                frame_state = None;
+                last_drawn_minute = None;
+                last_drawn_second = None;
+                last_planetary_minute = None;
+                last_tick = Instant::now() - Duration::from_secs(1);
+            }
         }
 
         if last_tick.elapsed() >= Duration::from_secs(1) {
@@ -801,6 +860,7 @@ fn main() -> anyhow::Result<()> {
                     log::warn!("RGB LED update failed: {e:?}");
                 }
                 frame_state = None;
+                last_planetary_minute = None;
                 continue;
             }
 
@@ -823,6 +883,7 @@ fn main() -> anyhow::Result<()> {
                     log::warn!("RGB LED update failed: {e:?}");
                 }
                 frame_state = None; // force a full repaint once data is back
+                last_planetary_minute = None;
                 continue;
             };
             status_screen = None;
@@ -870,11 +931,37 @@ fn main() -> anyhow::Result<()> {
                 log::warn!("RGB LED update failed: {e:?}");
             }
 
+            let current_minute = now_local_secs.div_euclid(60);
+
+            if active_view == DashboardView::PlanetaryHours {
+                if let Some(snap) = planetary_hours::compute_planetary_hours(&days_data, epoch) {
+                    if last_planetary_minute != Some(current_minute) {
+                        let header_str = format_header_str(
+                            &local,
+                            today_row,
+                            settings.date_mode,
+                            &selected_location.header_label(),
+                            settings.language,
+                        );
+                        planetary_screen::draw_full(
+                            &mut display,
+                            &header_str,
+                            settings.language,
+                            &snap,
+                        )?;
+                        last_planetary_minute = Some(current_minute);
+                    }
+                    continue;
+                } else {
+                    active_view = DashboardView::PrayerTimes;
+                    frame_state = None;
+                }
+            }
+
             let day_changed = frame_state
                 .as_ref()
                 .map(|f| f.today_key != today_key)
                 .unwrap_or(true);
-            let current_minute = now_local_secs.div_euclid(60);
 
             if day_changed {
                 draw_full_dashboard(
@@ -1286,11 +1373,11 @@ where
     })
 }
 
-const CARD_MARGIN: i32 = 4;
-const CARD_GAP: i32 = 8;
-const CARD_W: u32 = 88;
-const CARD_H: u32 = 95;
-const CARD_Y: i32 = 210;
+pub(crate) const CARD_MARGIN: i32 = 4;
+pub(crate) const CARD_GAP: i32 = 8;
+pub(crate) const CARD_W: u32 = 88;
+pub(crate) const CARD_H: u32 = 95;
+pub(crate) const CARD_Y: i32 = 210;
 
 /// Visual state of a footer vakit box.
 #[derive(Clone, Copy, PartialEq)]
@@ -1356,7 +1443,11 @@ fn format_next_line(next_label: &str, lang: Language) -> String {
     )
 }
 
-fn draw_header_bar<D>(display: &mut D, header_str: &str, lang: Language) -> anyhow::Result<()>
+pub(crate) fn draw_header_bar<D>(
+    display: &mut D,
+    header_str: &str,
+    lang: Language,
+) -> anyhow::Result<()>
 where
     D: DrawTarget<Color = Rgb565>,
 {

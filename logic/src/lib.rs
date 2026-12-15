@@ -11,6 +11,7 @@
 pub mod cloud;
 pub mod language;
 pub mod location;
+pub mod planetary_hours;
 pub mod prayer_times;
 pub mod time_utils;
 pub mod touch_calibration;

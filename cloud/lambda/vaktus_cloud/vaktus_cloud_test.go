@@ -115,8 +115,8 @@ func TestEmushafClientSendsUserAgentAndBuildsCompactPack(t *testing.T) {
 		switch r.URL.Path {
 		case "/vakitler/13877":
 			_, _ = w.Write([]byte(`[
-				{"MiladiTarihKisa":"09.12.2026","MiladiTarihUzunIso8601":"2026-12-09T00:00:00.0000000+01:00","HicriTarihKisa":"30.6.1448","Imsak":"06:33","Ogle":"12:39","Ikindi":"14:16","Aksam":"16:35","Yatsi":"18:21","GreenwichOrtalamaZamani":3.0},
-				{"MiladiTarihKisa":"09.01.2027","MiladiTarihUzunIso8601":"2027-01-09T00:00:00.0000000+01:00","HicriTarihKisa":"1.8.1448","Imsak":"06:51","Ogle":"12:48","Ikindi":"14:32","Aksam":"16:50","Yatsi":"18:35","GreenwichOrtalamaZamani":3.0}
+				{"MiladiTarihKisa":"09.12.2026","MiladiTarihUzunIso8601":"2026-12-09T00:00:00.0000000+01:00","HicriTarihKisa":"30.6.1448","Imsak":"06:33","Gunes":"08:37","Ogle":"12:39","Ikindi":"14:16","Aksam":"16:35","Yatsi":"18:21","GreenwichOrtalamaZamani":3.0},
+				{"MiladiTarihKisa":"09.01.2027","MiladiTarihUzunIso8601":"2027-01-09T00:00:00.0000000+01:00","HicriTarihKisa":"1.8.1448","Imsak":"06:51","Gunes":"08:48","Ogle":"12:48","Ikindi":"14:32","Aksam":"16:50","Yatsi":"18:35","GreenwichOrtalamaZamani":3.0}
 			]`))
 		case "/ilceler/721":
 			_, _ = w.Write([]byte(`[{"IlceAdi":"HAARLEM","IlceAdiEn":"HAARLEM","IlceID":"13877"}]`))
@@ -137,7 +137,10 @@ func TestEmushafClientSendsUserAgentAndBuildsCompactPack(t *testing.T) {
 	if pack.ValidFrom != "2026-12-09" || pack.ValidUntil != "2027-01-09" {
 		t.Errorf("valid range = %s..%s", pack.ValidFrom, pack.ValidUntil)
 	}
-	if len(pack.D) != 2 || pack.D[0].TZOffsetMin != 60 {
+	if pack.V != prayerPackVersion {
+		t.Errorf("pack.V = %d, want %d", pack.V, prayerPackVersion)
+	}
+	if len(pack.D) != 2 || pack.D[0].Gunes != "08:37" || pack.D[0].TZOffsetMin != 60 {
 		t.Errorf("unexpected rows: %#v", pack.D)
 	}
 
@@ -238,13 +241,13 @@ func TestCachePrayersReadThroughArchiveAndStaleFallback(t *testing.T) {
 	store := &mockS3{objs: map[string]memObj{}, now: now}
 	up := &mockUpstream{
 		prayerPack: PrayerPack{
-			V:          1,
+			V:          prayerPackVersion,
 			ID:         "13877",
 			ValidFrom:  "2026-12-09",
 			ValidUntil: "2027-01-09",
 			D: []PrayerDayRow{{
 				Date: "15.12.2026", HijriDate: "6.7.1448",
-				Imsak: "06:38", Ogle: "12:41", Ikindi: "14:17", Aksam: "16:36", Yatsi: "18:22",
+				Imsak: "06:38", Gunes: "08:42", Ogle: "12:41", Ikindi: "14:17", Aksam: "16:36", Yatsi: "18:22",
 				TZOffsetMin: 60,
 			}},
 		},
@@ -283,6 +286,20 @@ func TestCachePrayersReadThroughArchiveAndStaleFallback(t *testing.T) {
 	if up.prayerCalls != 2 || stalePack.ValidUntil != "2027-01-09" {
 		t.Fatalf("expected stale pack on upstream error, got calls=%d pack=%#v", up.prayerCalls, stalePack)
 	}
+
+	// 4) Legacy v1 S3 cache entry triggers an immediate upstream refresh to v2.
+	up.prayerErr = nil
+	store.objs["prayers/13877/current.json"] = memObj{
+		data:    []byte(`{"v":1,"id":"13877","valid_from":"2026-12-09","valid_until":"2027-01-09","d":[["15.12.2026","6.7.1448","06:38","12:41","14:17","16:36","18:22",60]]}`),
+		lastMod: now,
+	}
+	upgraded, err := cache.GetPrayers(context.Background(), "13877", now)
+	if err != nil {
+		t.Fatalf("v1 upgrade fetch failed: %v", err)
+	}
+	if up.prayerCalls != 3 || upgraded.V != prayerPackVersion || upgraded.D[0].Gunes != "08:42" {
+		t.Fatalf("expected v2 upgrade from upstream, got calls=%d pack=%#v", up.prayerCalls, upgraded)
+	}
 }
 
 func TestHandlerSQSEndToEnd(t *testing.T) {
@@ -290,10 +307,10 @@ func TestHandlerSQSEndToEnd(t *testing.T) {
 	store := &mockS3{objs: map[string]memObj{}, now: now}
 	up := &mockUpstream{
 		prayerPack: PrayerPack{
-			V: 1, ID: "9541", ValidFrom: "2026-12-14", ValidUntil: "2027-01-14",
+			V: prayerPackVersion, ID: "9541", ValidFrom: "2026-12-14", ValidUntil: "2027-01-14",
 			D: []PrayerDayRow{{
 				Date: "15.12.2026", HijriDate: "6.7.1448",
-				Imsak: "06:42", Ogle: "13:04", Ikindi: "15:22", Aksam: "17:43", Yatsi: "19:10",
+				Imsak: "06:42", Gunes: "08:15", Ogle: "13:04", Ikindi: "15:22", Aksam: "17:43", Yatsi: "19:10",
 				TZOffsetMin: 180,
 			}},
 		},
