@@ -1,7 +1,8 @@
 //! Pure calendar/timezone arithmetic — no libc `tzset`/`localtime_r` calls, since
 //! it's not certain those are exposed through the ESP-IDF Rust bindings on every
-//! version. Only the Europe/Amsterdam offset is needed here, computed straight
-//! from the EU DST rule (last Sunday of March/October, 01:00 UTC).
+//! version. Supports explicit per-day UTC offsets (from `PrayerPack` rows) as
+//! well as the Europe/Amsterdam fallback (EU DST rule: last Sunday of
+//! March/October, 01:00 UTC) when no prayer-time cache is loaded yet.
 
 pub const SECS_PER_DAY: i64 = 86_400;
 
@@ -68,7 +69,8 @@ pub fn amsterdam_offset_seconds(epoch: i64) -> i64 {
     }
 }
 
-/// Local (Amsterdam) wall-clock broken-down time for a UTC epoch timestamp.
+/// Local wall-clock broken-down time for a UTC epoch timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalTime {
     pub year: i64,
     pub month: u32,
@@ -79,9 +81,16 @@ pub struct LocalTime {
 }
 
 impl LocalTime {
+    /// Converts a UTC epoch timestamp to local time using the Europe/Amsterdam
+    /// offset fallback.
     pub fn from_epoch(epoch: i64) -> Self {
-        let offset = amsterdam_offset_seconds(epoch);
-        let local_epoch = epoch + offset;
+        Self::from_epoch_with_offset(epoch, amsterdam_offset_seconds(epoch))
+    }
+
+    /// Converts a UTC epoch timestamp to local time using an explicit UTC
+    /// offset in seconds (e.g. `3600` for UTC+1, `10800` for UTC+3, `0` for UTC).
+    pub fn from_epoch_with_offset(epoch: i64, offset_secs: i64) -> Self {
+        let local_epoch = epoch + offset_secs;
         let days = local_epoch.div_euclid(SECS_PER_DAY);
         let sod = local_epoch.rem_euclid(SECS_PER_DAY);
         let (year, month, day) = civil_from_days(days);
@@ -105,6 +114,12 @@ impl LocalTime {
         format_date_key(self.year, self.month, self.day)
     }
 
+    /// ISO 8601 calendar date (`YYYY-MM-DD`) used in shadow metadata and cloud
+    /// requests so date strings sort and compare lexicographically.
+    pub fn iso_date(&self) -> String {
+        format_iso_date(self.year, self.month, self.day)
+    }
+
     pub fn weekday_name(&self) -> &'static str {
         let days = days_from_civil(self.year, self.month, self.day);
         WEEKDAY_NAMES[weekday_from_days(days) as usize]
@@ -114,6 +129,39 @@ impl LocalTime {
 /// Matches the ezanvakti API's `MiladiTarihKisa` field format ("DD.MM.YYYY").
 pub fn format_date_key(year: i64, month: u32, day: u32) -> String {
     format!("{day:02}.{month:02}.{year}")
+}
+
+/// Formats a civil date as ISO `YYYY-MM-DD`.
+pub fn format_iso_date(year: i64, month: u32, day: u32) -> String {
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Parses a strict ISO `YYYY-MM-DD` date string into `(year, month, day)`,
+/// rejecting non-existent calendar dates such as `2026-02-30`.
+pub fn parse_iso_date(s: &str) -> Option<(i64, u32, u32)> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let m: u32 = s[5..7].parse().ok()?;
+    let d: u32 = s[8..10].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let days = days_from_civil(y, m, d);
+    if civil_from_days(days) != (y, m, d) {
+        return None;
+    }
+    Some((y, m, d))
+}
+
+/// Signed number of calendar days from `from_iso` to `until_iso` (`until - from`).
+/// Returns `None` if either string is not a valid `YYYY-MM-DD` date.
+pub fn days_until(from_iso: &str, until_iso: &str) -> Option<i64> {
+    let (fy, fm, fd) = parse_iso_date(from_iso)?;
+    let (uy, um, ud) = parse_iso_date(until_iso)?;
+    Some(days_from_civil(uy, um, ud) - days_from_civil(fy, fm, fd))
 }
 
 /// Parses an "HH:MM" string into seconds since midnight.
@@ -232,5 +280,64 @@ mod tests {
         assert_eq!(parse_hhmm_to_seconds(""), None);
         assert_eq!(parse_hhmm_to_seconds("no-colon"), None);
         assert_eq!(parse_hhmm_to_seconds("aa:bb"), None);
+    }
+
+    #[test]
+    fn local_time_from_epoch_with_offset_supports_multiple_timezones() {
+        // 2026-12-15 21:30:00 UTC
+        let epoch = days_from_civil(2026, 12, 15) * SECS_PER_DAY + 21 * 3600 + 30 * 60;
+
+        // London (UTC+0) -> 2026-12-15 21:30
+        let london = LocalTime::from_epoch_with_offset(epoch, 0);
+        assert_eq!((london.year, london.month, london.day), (2026, 12, 15));
+        assert_eq!((london.hour, london.minute), (21, 30));
+        assert_eq!(london.iso_date(), "2026-12-15");
+
+        // Haarlem winter (UTC+1 / +60 min) -> 2026-12-15 22:30
+        let haarlem_w = LocalTime::from_epoch_with_offset(epoch, 60 * 60);
+        assert_eq!(
+            (haarlem_w.year, haarlem_w.month, haarlem_w.day),
+            (2026, 12, 15)
+        );
+        assert_eq!((haarlem_w.hour, haarlem_w.minute), (22, 30));
+
+        // Haarlem summer (UTC+2 / +120 min) -> 2026-12-15 23:30
+        let haarlem_s = LocalTime::from_epoch_with_offset(epoch, 120 * 60);
+        assert_eq!((haarlem_s.hour, haarlem_s.minute), (23, 30));
+
+        // Istanbul (UTC+3 / +180 min) -> crosses midnight to 2026-12-16 00:30
+        let istanbul = LocalTime::from_epoch_with_offset(epoch, 180 * 60);
+        assert_eq!(
+            (istanbul.year, istanbul.month, istanbul.day),
+            (2026, 12, 16)
+        );
+        assert_eq!((istanbul.hour, istanbul.minute), (0, 30));
+        assert_eq!(istanbul.date_key(), "16.12.2026");
+        assert_eq!(istanbul.iso_date(), "2026-12-16");
+
+        // Negative offset (UTC-5) at 02:00 UTC crosses backwards to previous day
+        let early_utc = days_from_civil(2026, 1, 1) * SECS_PER_DAY + 2 * 3600;
+        let ny = LocalTime::from_epoch_with_offset(early_utc, -5 * 3600);
+        assert_eq!((ny.year, ny.month, ny.day, ny.hour), (2025, 12, 31, 21));
+    }
+
+    #[test]
+    fn iso_date_parsing_and_days_until_handle_month_and_year_boundaries() {
+        assert_eq!(parse_iso_date("2026-12-31"), Some((2026, 12, 31)));
+        assert_eq!(parse_iso_date("2024-02-29"), Some((2024, 2, 29)));
+        assert_eq!(parse_iso_date("2026-02-29"), None);
+        assert_eq!(parse_iso_date("2026-13-01"), None);
+        assert_eq!(parse_iso_date("31.12.2026"), None);
+
+        // Year boundary
+        assert_eq!(days_until("2026-12-28", "2027-01-04"), Some(7));
+        assert_eq!(days_until("2026-12-29", "2027-01-04"), Some(6));
+        // Month boundary (non-leap vs leap February)
+        assert_eq!(days_until("2026-02-25", "2026-03-01"), Some(4));
+        assert_eq!(days_until("2024-02-25", "2024-03-01"), Some(5));
+        // Past / same day
+        assert_eq!(days_until("2026-12-15", "2026-12-15"), Some(0));
+        assert_eq!(days_until("2026-12-16", "2026-12-15"), Some(-1));
+        assert_eq!(days_until("bad", "2026-12-15"), None);
     }
 }

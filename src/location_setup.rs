@@ -1,21 +1,14 @@
-//! On-device location selection UI (issue #21): a typed-search + bounded-picker
-//! flow over the Ezan Vakti country → city → district hierarchy.
+//! On-device location selection UI: a keyboard-first, cloud-filtered
+//! country → city → district picker backed by AWS IoT lazy read-through cache.
 //!
-//! Follows the same interaction model as the WiFi setup flow — a "draw once,
-//! then poll `sample_position` in a debounced loop" per screen, the shared
-//! on-screen [`crate::keyboard`] for the search box, and the header back-arrow
-//! tap square as the cancel/return control. Rather than render the full
-//! (potentially thousands-long) API list on a resistive-touch panel, each level
-//! fetches its list once, then the user types a query and picks from the capped,
-//! filtered matches.
-//!
-//! The pure list model / parsing / filtering lives in `namaz-vakti-logic`; the
-//! HTTPS list fetches and NVS persistence live in [`crate::location`]. This
-//! module only orchestrates the UI and returns the confirmed selection; the
-//! caller ([`crate::main`]) persists it and refreshes the prayer-time cache.
+//! Each level opens the on-screen keyboard first so the user enters a query,
+//! sends a Basic Ingest request (`$aws/rules/vaktus_location/<thing>`) with a
+//! monotonically increasing `req: u32`, waits up to 10 s for the matching
+//! `cmd/<thing>/location` reply (at most 7 items), and renders the bounded
+//! picker. No full lists or external HTTPS requests ever touch the ESP32.
 
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use embedded_graphics::{
     prelude::*,
@@ -25,18 +18,19 @@ use embedded_hal::spi::SpiDevice;
 
 use namaz_vakti_logic::language::{self, Language, Msg};
 
+use crate::cloud::CloudHandle;
 use crate::framebuf::{self, BufferedDisplay};
 use crate::keyboard;
-use crate::location::{self, LocationEntry, SelectedLocation};
+use crate::location::{LocationItem, LocationLevel, SelectedLocation};
 use crate::text::{self, HAlign};
 use crate::touch::Xpt2046;
 use crate::touch_calibration::Calibration;
 use crate::{settings_screen, Rgb565};
 
-/// Maximum filtered matches shown at once. Kept small so the resistive-touch
-/// rows stay comfortably tappable and the list never scrolls; the user narrows
-/// the query instead. A truncation note is shown when more matched.
-const MAX_RESULTS: usize = 7;
+/// A search query rarely needs to be long — a few characters narrow any list.
+const MAX_QUERY_LEN: usize = 24;
+/// Maximum wait for a cloud location search response before showing an error.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 // --- Results picker geometry (shared by draw + hit-test) ---
 const ROW_X: i32 = 8;
@@ -60,16 +54,16 @@ pub fn run_setup<D, SPI>(
     touch: &mut Xpt2046<SPI>,
     calibration: &Calibration,
     lang: Language,
+    cloud: &mut CloudHandle,
 ) -> anyhow::Result<Option<SelectedLocation>>
 where
     D: DrawTarget<Color = Rgb565>,
     SPI: SpiDevice,
 {
-    let mut country: Option<LocationEntry> = None;
-    let mut city: Option<LocationEntry> = None;
+    let mut country: Option<LocationItem> = None;
+    let mut city: Option<LocationItem> = None;
 
     loop {
-        // The current level is the deepest one not yet chosen.
         if country.is_none() {
             match run_level(
                 display,
@@ -78,10 +72,12 @@ where
                 lang,
                 Msg::LocationSearchCountry,
                 None,
-                location::fetch_countries,
+                LocationLevel::Countries,
+                "",
+                cloud,
             )? {
                 Some(c) => country = Some(c),
-                None => return Ok(None), // backing out of country cancels the flow
+                None => return Ok(None),
             }
         } else if city.is_none() {
             let c = country.as_ref().unwrap();
@@ -93,10 +89,12 @@ where
                 lang,
                 Msg::LocationSearchCity,
                 Some(&crumb),
-                || location::fetch_cities(&c.id),
+                LocationLevel::Cities,
+                c.id(),
+                cloud,
             )? {
                 Some(s) => city = Some(s),
-                None => country = None, // back → re-pick the country
+                None => country = None,
             }
         } else {
             let c = country.as_ref().unwrap();
@@ -109,61 +107,50 @@ where
                 lang,
                 Msg::LocationSearchDistrict,
                 Some(&crumb),
-                || location::fetch_districts(&s.id),
+                LocationLevel::Districts,
+                s.id(),
+                cloud,
             )? {
                 Some(district) => {
                     return Ok(Some(SelectedLocation {
-                        country_id: c.id.clone(),
+                        country_id: c.id().to_string(),
                         country_name: c.display_name().to_string(),
-                        city_id: s.id.clone(),
+                        city_id: s.id().to_string(),
                         city_name: s.display_name().to_string(),
-                        district_id: district.id.clone(),
+                        district_id: district.id().to_string(),
                         district_name: district.display_name().to_string(),
                     }));
                 }
-                None => city = None, // back → re-pick the city
+                None => city = None,
             }
         }
     }
 }
 
-/// The outcome of one level's search+pick loop.
+/// The outcome of one level's picker step.
 enum LevelResult {
-    Picked(LocationEntry),
+    Picked(LocationItem),
     Back,
 }
 
-/// Runs one level: fetch the list once (with a loading indicator), then loop
-/// search-box → filtered picker until the user picks an entry or backs out.
-///
-/// `fetch` is called once up front; a fetch error shows the error state and
-/// returns `Back` (there's nothing to search). `crumb` is the breadcrumb shown
-/// alongside the search prompt.
-fn run_level<D, SPI, F>(
+/// Runs one level: keyboard entry → cloud search request (with loading screen
+/// and 10 s timeout) → bounded picker (max 7 results).
+#[allow(clippy::too_many_arguments)]
+fn run_level<D, SPI>(
     display: &mut BufferedDisplay<D>,
     touch: &mut Xpt2046<SPI>,
     calibration: &Calibration,
     lang: Language,
     title: Msg,
     crumb: Option<&str>,
-    fetch: F,
-) -> anyhow::Result<Option<LocationEntry>>
+    level: LocationLevel,
+    parent: &str,
+    cloud: &mut CloudHandle,
+) -> anyhow::Result<Option<LocationItem>>
 where
     D: DrawTarget<Color = Rgb565>,
     SPI: SpiDevice,
-    F: Fn() -> anyhow::Result<Vec<LocationEntry>>,
 {
-    crate::draw_status(display, &[language::text(lang, Msg::LocationLoading)], lang)?;
-    let entries = match fetch() {
-        Ok(e) => e,
-        Err(e) => {
-            log::warn!("Location list fetch failed: {e:?}");
-            crate::draw_status(display, &[language::text(lang, Msg::LocationError)], lang)?;
-            sleep(Duration::from_millis(2000));
-            return Ok(match_to_option(LevelResult::Back));
-        }
-    };
-
     loop {
         let query = match keyboard::run_text_entry(
             display,
@@ -175,30 +162,73 @@ where
             MAX_QUERY_LEN,
         )? {
             Some(q) => q,
-            None => return Ok(match_to_option(LevelResult::Back)),
+            None => return Ok(None),
         };
 
-        let (matches, truncated) = location::filter(&entries, &query, MAX_RESULTS);
-        // Clone the matched entries so the borrow of `entries` doesn't outlive
-        // the picker loop below (which mutably borrows the display).
-        let matches: Vec<LocationEntry> = matches.into_iter().cloned().collect();
+        crate::draw_status(display, &[language::text(lang, Msg::LocationLoading)], lang)?;
+        let req = cloud.start_location_search(level, parent.to_string(), query);
+        let resp = wait_for_search(touch, calibration, cloud, req);
 
-        match run_picker(display, touch, calibration, lang, &matches, truncated)? {
-            LevelResult::Picked(entry) => return Ok(Some(entry)),
-            LevelResult::Back => continue, // re-search this level
+        let resp = match resp {
+            SearchWait::Cancelled => continue,
+            SearchWait::Response(r) if r.error.is_none() => r,
+            SearchWait::Response(r) => {
+                log::warn!("Cloud location search returned error: {:?}", r.error);
+                crate::draw_status(display, &[language::text(lang, Msg::LocationError)], lang)?;
+                sleep(Duration::from_millis(2000));
+                continue;
+            }
+            SearchWait::Timeout => {
+                log::warn!("Cloud location search timed out (req={req})");
+                crate::draw_status(display, &[language::text(lang, Msg::LocationError)], lang)?;
+                sleep(Duration::from_millis(2000));
+                continue;
+            }
+        };
+
+        match run_picker(
+            display,
+            touch,
+            calibration,
+            lang,
+            &resp.items,
+            resp.truncated,
+        )? {
+            LevelResult::Picked(item) => return Ok(Some(item)),
+            LevelResult::Back => continue,
         }
     }
 }
 
-/// A search query rarely needs to be long — a few characters narrow any list.
-const MAX_QUERY_LEN: usize = 24;
+enum SearchWait {
+    Response(crate::location::LocationSearchResponse),
+    Timeout,
+    Cancelled,
+}
 
-/// `LevelResult::Back` → `None`, `Picked` → `Some`. A tiny helper so the fetch
-/// error / cancel paths read clearly.
-fn match_to_option(r: LevelResult) -> Option<LocationEntry> {
-    match r {
-        LevelResult::Picked(e) => Some(e),
-        LevelResult::Back => None,
+/// Waits up to [`SEARCH_TIMEOUT`] for the matching `req` response while letting
+/// the user tap the top-right back area to cancel early if offline.
+fn wait_for_search<SPI: SpiDevice>(
+    touch: &mut Xpt2046<SPI>,
+    calibration: &Calibration,
+    cloud: &mut CloudHandle,
+    req: u32,
+) -> SearchWait {
+    let deadline = Instant::now() + SEARCH_TIMEOUT;
+    keyboard::wait_for_release(touch);
+    loop {
+        if let Some(resp) = cloud.poll_location_response(req, Duration::from_millis(50)) {
+            return SearchWait::Response(resp);
+        }
+        if let Ok(Some((xr, yr))) = touch.sample_position() {
+            let (x, y) = calibration.to_screen(xr, yr);
+            if settings_screen::point_in_icon(x, y) {
+                return SearchWait::Cancelled;
+            }
+        }
+        if Instant::now() >= deadline {
+            return SearchWait::Timeout;
+        }
     }
 }
 
@@ -209,7 +239,7 @@ fn run_picker<D, SPI>(
     touch: &mut Xpt2046<SPI>,
     calibration: &Calibration,
     lang: Language,
-    matches: &[LocationEntry],
+    matches: &[LocationItem],
     truncated: bool,
 ) -> anyhow::Result<LevelResult>
 where
@@ -258,7 +288,7 @@ fn picker_hit(x: i32, y: i32, n: usize) -> Option<usize> {
 fn draw_picker<D>(
     display: &mut BufferedDisplay<D>,
     lang: Language,
-    matches: &[LocationEntry],
+    matches: &[LocationItem],
     truncated: bool,
 ) -> anyhow::Result<()>
 where
@@ -268,7 +298,6 @@ where
         settings_screen::draw_back_icon(fb)?;
 
         if matches.is_empty() {
-            // No-results state: the back arrow re-opens the search box.
             text::draw_line(
                 fb,
                 language::text(lang, Msg::LocationNoResults),
@@ -281,12 +310,10 @@ where
             return Ok(());
         }
 
-        for (i, entry) in matches.iter().enumerate() {
-            draw_row(fb, i, entry.display_name())?;
+        for (i, item) in matches.iter().enumerate() {
+            draw_row(fb, i, item.display_name())?;
         }
 
-        // Note that some matches were dropped by the cap, so an absent row doesn't
-        // read as "not in the API".
         if truncated {
             text::draw_line(
                 fb,
@@ -302,9 +329,6 @@ where
     })
 }
 
-/// Draws one full-width result row. Location names come from the API in their
-/// own (Latin) script, so they're rendered with the default (Latin) font
-/// regardless of the active UI language.
 fn draw_row<D>(display: &mut D, index: usize, label: &str) -> anyhow::Result<()>
 where
     D: DrawTarget<Color = Rgb565>,
