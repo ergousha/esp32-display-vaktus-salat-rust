@@ -47,11 +47,14 @@ use mipidsi::{
     Builder,
 };
 
+use namaz_vakti_logic::cloud::{DateMode, LocalDirty};
 use namaz_vakti_logic::language::{self, Language, Msg};
 use namaz_vakti_logic::zone::Zone;
 
+use cloud::CloudToUi;
 use framebuf::BufferedDisplay;
-use prayer::DayTimes;
+use location::SelectedLocation;
+use prayer::{DayTimes, PrayerPack};
 use time_utils::LocalTime;
 use touch::Xpt2046;
 use wifi_credentials::WifiCredentials;
@@ -62,30 +65,6 @@ const BACKLIGHT_DUTY_PERCENT: u32 = 100;
 
 // `PLATFORM`: this product as platform.toml describes it (platform-build).
 include!(concat!(env!("OUT_DIR"), "/platform.rs"));
-
-/// Which calendar the header's date is shown in. Chosen from the settings
-/// screen and persisted to NVS; the discriminant doubles as the stored byte.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DateMode {
-    Miladi,
-    Hijri,
-}
-
-impl DateMode {
-    fn to_u8(self) -> u8 {
-        match self {
-            DateMode::Miladi => 0,
-            DateMode::Hijri => 1,
-        }
-    }
-
-    fn from_u8(value: u8) -> Self {
-        match value {
-            1 => DateMode::Hijri,
-            _ => DateMode::Miladi,
-        }
-    }
-}
 
 type Rgb565 = embedded_graphics::pixelcolor::Rgb565;
 
@@ -326,7 +305,11 @@ fn main() -> anyhow::Result<()> {
     // a "reconnecting" indicator (there is cached data to fall back on) rather
     // than a first-time "connecting" splash. ---
     let cache_nvs = cache::open(nvs.clone())?;
-    let mut days_data = cache::load(&cache_nvs);
+    let mut prayer_pack: Option<PrayerPack> = cache::load(&cache_nvs);
+    let mut days_data: Vec<DayTimes> = prayer_pack
+        .as_ref()
+        .map(PrayerPack::to_day_times)
+        .unwrap_or_default();
     let have_cache = !days_data.is_empty();
 
     // --- Persisted prayer-time location (issue #21) ---
@@ -389,56 +372,37 @@ fn main() -> anyhow::Result<()> {
     }
     log::info!("SNTP sync status: {:?}", sntp.get_sync_status());
 
-    // --- Cloud link (AWS IoT: provisioning, OTA updates, shadow) ---
-    // Runs on its own thread; the dashboard never waits for it.
-    cloud::spawn(platform, nvs.clone());
+    // --- Cloud link (AWS IoT: provisioning, OTA updates, shadow, prayer packs,
+    // lazy-cached location search) ---
+    // Runs on its own thread; the dashboard never blocks on it.
+    let mut cloud = cloud::spawn(platform, nvs.clone());
 
-    // --- Prayer time data: the NVS cache (loaded above) lets a reboot show the
-    // dashboard immediately instead of blocking on a fresh HTTPS fetch ---
-    let mut last_fetch_attempt;
+    let mut last_fetch_attempt: i64 = 0;
+    let mut pending_location: Option<PendingLocation> = None;
+    let mut status_screen: Option<Msg> = None;
+
     if days_data.is_empty() {
+        log::info!(
+            "No cached prayer pack in NVS; waiting for cloud (district {})",
+            selected_location.district_id
+        );
         draw_status(
             &mut display,
-            &[language::text(settings.language, Msg::PrayerDownloading)],
+            &[language::text(settings.language, Msg::WaitingForCloud)],
             settings.language,
         )?;
-        // A failed initial fetch must not be fatal: with an empty cache there
-        // is nothing to show yet, but the device should stay alive, show a
-        // status screen, and let the main loop's throttled refresh path keep
-        // retrying (DNS/API outages, TLS failures and captive WiFi are all
-        // recoverable without a reboot).
-        match fetch_with_retry(
-            &mut display,
-            5,
-            settings.language,
-            &selected_location.district_id,
-        ) {
-            Ok(fresh) => {
-                cache::save(&cache_nvs, &fresh);
-                days_data = fresh;
-            }
-            Err(e) => {
-                log::warn!("Initial prayer-time fetch failed, retrying in background: {e:?}");
-                draw_status(
-                    &mut display,
-                    &[
-                        language::text(settings.language, Msg::PrayerFetchFailed),
-                        language::text(settings.language, Msg::RetryingInBackground),
-                    ],
-                    settings.language,
-                )?;
-            }
-        }
-        // Record the attempt in both cases so the main loop waits the throttle
-        // interval before its next try instead of hammering a failed endpoint.
+        status_screen = Some(Msg::WaitingForCloud);
+        cloud.request_prayers(selected_location.district_id.clone(), None);
         last_fetch_attempt = now_epoch();
-    } else {
+    } else if let Some(pack) = &prayer_pack {
         log::info!(
-            "Loaded {} cached prayer-time days from NVS",
-            days_data.len()
+            "Loaded cached prayer pack from NVS (id={}, days={}, valid_until={})",
+            pack.id,
+            pack.d.len(),
+            pack.valid_until
         );
-        last_fetch_attempt = 0;
     }
+    log_main_stack_hwm("boot");
 
     // Tracks what's currently on screen so the main loop only repaints the
     // small regions that actually changed instead of the whole panel (a full
@@ -461,8 +425,154 @@ fn main() -> anyhow::Result<()> {
 
     // --- Main loop ---
     loop {
+        // Process cloud events (incoming prayer packs and shadow config deltas)
+        // on every loop iteration so updates apply immediately.
+        while let Some(ev) = cloud.try_recv() {
+            match ev {
+                CloudToUi::PrayerPackReceived(pack) => {
+                    if let Some(err) = pack.error {
+                        log::warn!("Cloud prayer fetch error for {}: {err}", pack.id);
+                        if pending_location
+                            .as_ref()
+                            .is_some_and(|p| p.location.district_id == pack.id)
+                        {
+                            log::warn!(
+                                "Keeping previous location {} after failed cloud switch to {}",
+                                selected_location.district_id,
+                                pack.id
+                            );
+                            pending_location = None;
+                        }
+                        cloud.report_state(Some(err));
+                    } else if pack.is_valid_data() {
+                        if pending_location
+                            .as_ref()
+                            .is_some_and(|p| p.location.district_id == pack.id)
+                        {
+                            let pending = pending_location.take().expect("checked above");
+                            log::info!(
+                                "Committing atomic remote location switch to {} ({})",
+                                pending.location.district_name,
+                                pending.location.district_id
+                            );
+                            location::save(&location_nvs, &pending.location);
+                            cache::save(&cache_nvs, &pack);
+                            selected_location = pending.location;
+                            days_data = pack.to_day_times();
+                            prayer_pack = Some(pack);
+                            frame_state = None;
+                            status_screen = None;
+                            last_drawn_minute = None;
+                            last_drawn_second = None;
+                            cloud.report_state(None);
+                        } else if pack.id == selected_location.district_id {
+                            if prayer_pack.as_ref() == Some(&pack) {
+                                log::debug!(
+                                    "Prayer pack for {} unchanged; skipping NVS write",
+                                    pack.id
+                                );
+                            } else {
+                                log::info!(
+                                    "Applied prayer pack for {} ({} days, valid_until={})",
+                                    pack.id,
+                                    pack.d.len(),
+                                    pack.valid_until
+                                );
+                                cache::save(&cache_nvs, &pack);
+                                days_data = pack.to_day_times();
+                                prayer_pack = Some(pack);
+                                frame_state = None;
+                                status_screen = None;
+                                last_drawn_minute = None;
+                                last_drawn_second = None;
+                                cloud.report_state(None);
+                            }
+                        } else {
+                            log::debug!(
+                                "Ignoring prayer pack for district {} (active={}, pending={:?})",
+                                pack.id,
+                                selected_location.district_id,
+                                pending_location.as_ref().map(|p| &p.location.district_id)
+                            );
+                        }
+                    }
+                }
+                CloudToUi::RemoteConfigDelta(delta) => {
+                    let applied = delta.apply_delta(
+                        settings.language,
+                        settings.date_mode,
+                        &selected_location,
+                    );
+                    let mut changed_now = false;
+                    if let Some(lang) = applied.language {
+                        log::info!("Applying remote shadow language: {lang:?}");
+                        settings.language = lang;
+                        settings::save_language(&settings_nvs, lang);
+                        changed_now = true;
+                    }
+                    if let Some(mode) = applied.date_mode {
+                        log::info!("Applying remote shadow date_mode: {mode:?}");
+                        settings.date_mode = mode;
+                        settings::save_date_mode(&settings_nvs, mode);
+                        changed_now = true;
+                    }
+                    if let Some(new_loc) = applied.location {
+                        let need_pack = new_loc.district_id != selected_location.district_id
+                            || prayer_pack
+                                .as_ref()
+                                .is_none_or(|p| p.id != new_loc.district_id);
+                        if need_pack {
+                            log::info!(
+                                "Staging atomic remote location change to {} ({})",
+                                new_loc.district_name,
+                                new_loc.district_id
+                            );
+                            let district_id = new_loc.district_id.clone();
+                            pending_location = Some(PendingLocation {
+                                location: new_loc,
+                                requested_at: Instant::now(),
+                            });
+                            cloud.request_prayers(district_id, None);
+                        } else {
+                            location::save(&location_nvs, &new_loc);
+                            selected_location = new_loc;
+                            changed_now = true;
+                        }
+                    }
+                    if changed_now {
+                        frame_state = None;
+                        status_screen = None;
+                        last_drawn_minute = None;
+                        last_drawn_second = None;
+                    }
+                    if !applied.errors.is_empty() {
+                        let err = applied.errors.join(",");
+                        log::warn!("Rejected invalid shadow delta fields: {err}");
+                        cloud.report_state(Some(err));
+                    } else if changed_now {
+                        cloud.report_state(None);
+                    }
+                }
+                CloudToUi::LocationResults(_) => {}
+            }
+        }
+
+        if pending_location
+            .as_ref()
+            .is_some_and(|p| p.requested_at.elapsed() >= Duration::from_secs(30))
+        {
+            if let Some(p) = pending_location.take() {
+                log::warn!(
+                    "Remote location switch to {} timed out; keeping {}",
+                    p.location.district_id,
+                    selected_location.district_id
+                );
+                cloud.report_state(Some("location_switch_timeout".into()));
+            }
+        }
+
         // Touch is polled every iteration (fast) so the gear tap feels
-        // responsive; the heavier clock/API-refresh logic below only runs once
+        // responsive; the heavier clock/refresh logic below only runs once
         // a second. Touch on the dashboard is used solely to hit-test the gear
         // icon — tapping elsewhere does nothing.
         match touch.sample_position() {
@@ -477,6 +587,7 @@ fn main() -> anyhow::Result<()> {
                             &calibration,
                             &settings_nvs,
                             &mut settings,
+                            &cloud,
                         )? {
                             SettingsExit::Back => {}
                             SettingsExit::Wifi => {
@@ -553,28 +664,42 @@ fn main() -> anyhow::Result<()> {
                                 )?;
                             }
                             SettingsExit::Location => {
-                                // Search + pick a new location. On a confirmed
-                                // selection, persist it and refresh the cached
-                                // prayer times; a failed refresh keeps the prior
-                                // cache so the dashboard never goes blank.
+                                // Search + pick a new location via AWS IoT lazy
+                                // cache. Location + prayer pack are committed
+                                // atomically only after valid prayer data arrives.
                                 if let Some(new_sel) = location_setup::run_setup(
                                     &mut display,
                                     &mut touch,
                                     &calibration,
                                     settings.language,
+                                    &mut cloud,
                                 )? {
-                                    location::save(&location_nvs, &new_sel);
-                                    selected_location = new_sel;
                                     let _ = draw_status(
                                         &mut display,
                                         &[language::text(settings.language, Msg::LocationSaving)],
                                         settings.language,
                                     );
-                                    match prayer::fetch_month(&selected_location.district_id) {
-                                        Ok(fresh) => {
-                                            cache::save(&cache_nvs, &fresh);
-                                            days_data = fresh;
+                                    cloud.request_prayers(new_sel.district_id.clone(), None);
+                                    match cloud.wait_for_prayer_pack(
+                                        &new_sel.district_id,
+                                        Duration::from_secs(12),
+                                    ) {
+                                        Some(pack) if pack.is_valid_data() => {
+                                            location::save(&location_nvs, &new_sel);
+                                            cache::save(&cache_nvs, &pack);
+                                            settings::mark_dirty(
+                                                &settings_nvs,
+                                                LocalDirty {
+                                                    location: true,
+                                                    ..Default::default()
+                                                },
+                                            );
+                                            selected_location = new_sel;
+                                            days_data = pack.to_day_times();
+                                            prayer_pack = Some(pack);
+                                            pending_location = None;
                                             last_fetch_attempt = now_epoch();
+                                            cloud.notify_local_config_changed();
                                             let _ = draw_status(
                                                 &mut display,
                                                 &[language::text(
@@ -585,10 +710,30 @@ fn main() -> anyhow::Result<()> {
                                             );
                                             std::thread::sleep(Duration::from_millis(1200));
                                         }
-                                        Err(e) => {
+                                        Some(err_pack) => {
+                                            let reason = err_pack
+                                                .error
+                                                .unwrap_or_else(|| "prayer_fetch_failed".into());
                                             log::warn!(
-                                                "Prayer fetch for new location failed, keeping cache: {e:?}"
+                                                "Cloud prayer fetch for new location failed ({reason}), keeping previous location"
                                             );
+                                            cloud.report_state(Some(reason));
+                                            let _ = draw_status(
+                                                &mut display,
+                                                &[language::text(
+                                                    settings.language,
+                                                    Msg::PrayerFetchFailed,
+                                                )],
+                                                settings.language,
+                                            );
+                                            std::thread::sleep(Duration::from_secs(2));
+                                        }
+                                        None => {
+                                            log::warn!(
+                                                "Timed out waiting for cloud prayer pack for {}, keeping previous location",
+                                                new_sel.district_id
+                                            );
+                                            cloud.report_state(Some("prayer_fetch_timeout".into()));
                                             let _ = draw_status(
                                                 &mut display,
                                                 &[language::text(
@@ -603,8 +748,10 @@ fn main() -> anyhow::Result<()> {
                                 }
                             }
                         }
+                        log_main_stack_hwm("after_settings");
                         // Leaving settings (or a sub-flow) forces a full repaint.
                         frame_state = None;
+                        status_screen = None;
                         last_drawn_minute = None;
                         last_drawn_second = None;
                     }
@@ -618,20 +765,43 @@ fn main() -> anyhow::Result<()> {
             last_tick = Instant::now();
 
             let epoch = now_epoch();
-            let local = LocalTime::from_epoch(epoch);
+            let offset_secs = prayer::resolve_offset_seconds(&days_data, epoch);
+            let local = LocalTime::from_epoch_with_offset(epoch, offset_secs);
+            let today_iso = local.iso_date();
             let today_key = local.date_key();
 
-            let need_refresh = !days_data.iter().any(|d| d.date == today_key);
+            let need_refresh = pending_location.is_none()
+                && prayer_pack
+                    .as_ref()
+                    .is_none_or(|p| p.needs_refresh(&selected_location.district_id, &today_iso, 7));
             if need_refresh && epoch - last_fetch_attempt >= 300 {
                 last_fetch_attempt = epoch;
-                match prayer::fetch_month(&selected_location.district_id) {
-                    Ok(fresh) => {
-                        log::info!("Prayer data refreshed ({} days)", fresh.len());
-                        cache::save(&cache_nvs, &fresh);
-                        days_data = fresh;
-                    }
-                    Err(e) => log::warn!("Prayer data refresh failed: {e:?}"),
+                let have_until = prayer_pack
+                    .as_ref()
+                    .filter(|p| p.id == selected_location.district_id)
+                    .map(|p| p.valid_until.clone());
+                log::info!(
+                    "Requesting prayer pack refresh from cloud (district={}, have_until={:?})",
+                    selected_location.district_id,
+                    have_until
+                );
+                cloud.request_prayers(selected_location.district_id.clone(), have_until);
+            }
+
+            if days_data.is_empty() {
+                if status_screen != Some(Msg::WaitingForCloud) {
+                    draw_status(
+                        &mut display,
+                        &[language::text(settings.language, Msg::WaitingForCloud)],
+                        settings.language,
+                    )?;
+                    status_screen = Some(Msg::WaitingForCloud);
                 }
+                if let Err(e) = rgb_led.set_zone(None) {
+                    log::warn!("RGB LED update failed: {e:?}");
+                }
+                frame_state = None;
+                continue;
             }
 
             let today_row = days_data.iter().find(|d| d.date == today_key);
@@ -640,11 +810,14 @@ fn main() -> anyhow::Result<()> {
             let next = timeline.iter().position(|e| e.at > now_local_secs);
 
             let Some(idx) = next else {
-                draw_status(
-                    &mut display,
-                    &[language::text(settings.language, Msg::PrayerDataMissing)],
-                    settings.language,
-                )?;
+                if status_screen != Some(Msg::PrayerDataMissing) {
+                    draw_status(
+                        &mut display,
+                        &[language::text(settings.language, Msg::PrayerDataMissing)],
+                        settings.language,
+                    )?;
+                    status_screen = Some(Msg::PrayerDataMissing);
+                }
                 // No active zone while data is missing → LED off (non-fatal).
                 if let Err(e) = rgb_led.set_zone(None) {
                     log::warn!("RGB LED update failed: {e:?}");
@@ -652,6 +825,7 @@ fn main() -> anyhow::Result<()> {
                 frame_state = None; // force a full repaint once data is back
                 continue;
             };
+            status_screen = None;
 
             let next_entry = &timeline[idx];
             let remaining = next_entry.at - now_local_secs;
@@ -773,6 +947,22 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
+struct PendingLocation {
+    location: SelectedLocation,
+    requested_at: Instant,
+}
+
+fn log_main_stack_hwm(tag: &str) {
+    let hwm = unsafe { esp_idf_svc::sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
+    let free_heap = unsafe { esp_idf_svc::sys::esp_get_free_heap_size() };
+    let largest_block = unsafe {
+        esp_idf_svc::sys::heap_caps_get_largest_free_block(esp_idf_svc::sys::MALLOC_CAP_8BIT)
+    };
+    log::info!(
+        "mem [{tag}]: main_stack_hwm={hwm} B, free_heap={free_heap} B, largest_8bit_block={largest_block} B"
+    );
+}
+
 struct FrameState {
     today_key: String,
     next_today_label: Option<&'static str>,
@@ -816,37 +1006,6 @@ fn build_timeline(days_data: &[DayTimes], local: &LocalTime) -> Vec<TimelineEntr
         }
     }
     out
-}
-
-fn fetch_with_retry<D>(
-    display: &mut BufferedDisplay<D>,
-    attempts: u32,
-    lang: Language,
-    district_id: &str,
-) -> anyhow::Result<Vec<DayTimes>>
-where
-    D: DrawTarget<Color = Rgb565>,
-{
-    let mut last_err = None;
-    for attempt in 1..=attempts {
-        match prayer::fetch_month(district_id) {
-            Ok(days) => return Ok(days),
-            Err(e) => {
-                log::warn!("Fetch attempt {attempt}/{attempts} failed: {e:?}");
-                let _ = draw_status(
-                    display,
-                    &[
-                        language::text(lang, Msg::PrayerDownloadFailed),
-                        language::text(lang, Msg::Retrying),
-                    ],
-                    lang,
-                );
-                last_err = Some(e);
-                std::thread::sleep(Duration::from_secs(3));
-            }
-        }
-    }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("unknown fetch error")))
 }
 
 /// Attempts per boot/reconnect before falling back to the on-device setup flow.
@@ -1032,6 +1191,7 @@ fn run_settings_screen<D, SPI>(
     calibration: &touch_calibration::Calibration,
     settings_nvs: &esp_idf_svc::nvs::EspNvs<esp_idf_svc::nvs::NvsDefault>,
     settings: &mut settings::Settings,
+    cloud: &cloud::CloudHandle,
 ) -> anyhow::Result<SettingsExit>
 where
     D: DrawTarget<Color = Rgb565>,
@@ -1060,13 +1220,33 @@ where
                         Some(settings_screen::Hit::About) => return Ok(SettingsExit::About),
                         Some(settings_screen::Hit::Location) => return Ok(SettingsExit::Location),
                         Some(settings_screen::Hit::Language(l)) => {
-                            settings.language = l;
-                            settings::save_language(settings_nvs, l);
+                            if settings.language != l {
+                                settings.language = l;
+                                settings::save_language(settings_nvs, l);
+                                settings::mark_dirty(
+                                    settings_nvs,
+                                    LocalDirty {
+                                        language: true,
+                                        ..Default::default()
+                                    },
+                                );
+                                cloud.notify_local_config_changed();
+                            }
                             settings_screen::draw(display, settings)?;
                         }
                         Some(settings_screen::Hit::DateMode(m)) => {
-                            settings.date_mode = m;
-                            settings::save_date_mode(settings_nvs, m);
+                            if settings.date_mode != m {
+                                settings.date_mode = m;
+                                settings::save_date_mode(settings_nvs, m);
+                                settings::mark_dirty(
+                                    settings_nvs,
+                                    LocalDirty {
+                                        date_mode: true,
+                                        ..Default::default()
+                                    },
+                                );
+                                cloud.notify_local_config_changed();
+                            }
                             settings_screen::draw(display, settings)?;
                         }
                         None => {}

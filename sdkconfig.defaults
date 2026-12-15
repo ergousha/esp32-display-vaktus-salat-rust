@@ -1,9 +1,8 @@
 # Rust often needs a bit of an extra main task stack size compared to C (the default is 3K).
-# Raised to 32K (issue #21): the on-device location flow runs the HTTPS list
-# fetches several call-frames deep inside the settings UI, and the mbedTLS
-# handshake's stack spike overflowed the previous 10K main-task stack (the boot
-# fetch survived only because it runs at a much shallower call depth).
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768
+# Lowered from 32K to 16K once direct external HTTPS fetches moved to the cloud
+# (measured peak main-task usage ~12.5K including the 8K SPI DMA buffer, leaving
+# ~3.9K headroom and returning 16K DRAM to the heap).
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
 
 # Increase a bit these stack sizes as they are also a bit too small by default
 CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
@@ -12,8 +11,8 @@ CONFIG_FREERTOS_IDLE_TASK_STACKSIZE=4096
 # You might have to increase this further if you spawn your own Rust threads
 CONFIG_PTHREAD_TASK_STACK_SIZE_DEFAULT=4096
 
-# Needed for esp_crt_bundle_attach (HTTPS certificate verification against the
-# ezanvakti.emushaf.net API)
+# Needed for esp_crt_bundle_attach (HTTPS certificate verification for OTA
+# firmware downloads in device-sdk/src/ota.rs)
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 
 # --- Flash layout: two OTA slots on the 4 MB part ---
@@ -35,8 +34,8 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 
 # --- AWS IoT over MQTT/TLS ---
 CONFIG_ESP_TLS_INSECURE=n
-# Free mbedTLS record buffers between records: prayer-time HTTPS, the MQTT
-# session and an OTA download can be open at once on a part without PSRAM.
+# Free mbedTLS record buffers between records: the MQTT session and an OTA
+# download share heap on a part without PSRAM.
 CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
 
 # --- ATECC608B secure element (I2C header: SDA GPIO32, SCL GPIO25) ---

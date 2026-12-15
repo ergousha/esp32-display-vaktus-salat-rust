@@ -49,6 +49,25 @@ impl Language {
     /// The selectable languages, in the order the settings screen lists them:
     /// alphabetical by endonym — English, Nederlands, Türkçe.
     pub const ALL: [Language; 3] = [Language::English, Language::Nederlands, Language::Turkish];
+
+    /// Short ISO-style wire code used in the `vaktus` Device Shadow (`"tr"`, `"en"`, `"nl"`).
+    pub fn as_code(self) -> &'static str {
+        match self {
+            Language::Turkish => "tr",
+            Language::English => "en",
+            Language::Nederlands => "nl",
+        }
+    }
+
+    /// Parses a wire code from the `vaktus` Device Shadow.
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code.trim() {
+            "tr" => Some(Language::Turkish),
+            "en" => Some(Language::English),
+            "nl" => Some(Language::Nederlands),
+            _ => None,
+        }
+    }
 }
 
 /// The 5 daily prayer names, indexed the same as [`crate::prayer_times`]'s
@@ -112,6 +131,7 @@ pub enum Msg {
     PrayerDownloadFailed,
     Retrying,
     PrayerDataMissing,
+    WaitingForCloud,
     // Dashboard
     NextPrayer,
     // Settings screen
@@ -183,6 +203,7 @@ pub fn text(lang: Language, msg: Msg) -> &'static str {
         (Language::Turkish, PrayerDownloadFailed) => "Namaz vakitleri indirilemedi",
         (Language::Turkish, Retrying) => "Tekrar deneniyor...",
         (Language::Turkish, PrayerDataMissing) => "Namaz vakti verisi eksik, yenileniyor...",
+        (Language::Turkish, WaitingForCloud) => "Bulut bekleniyor...",
         (Language::Turkish, NextPrayer) => "SIRADAKİ VAKİT:",
         (Language::Turkish, SettingsTitle) => "Ayarlar",
         (Language::Turkish, LanguageHeading) => "Dil",
@@ -243,6 +264,7 @@ pub fn text(lang: Language, msg: Msg) -> &'static str {
         (Language::English, PrayerDownloadFailed) => "Prayer times download failed",
         (Language::English, Retrying) => "Retrying...",
         (Language::English, PrayerDataMissing) => "Prayer data missing, refreshing...",
+        (Language::English, WaitingForCloud) => "Waiting for cloud...",
         (Language::English, NextPrayer) => "NEXT PRAYER:",
         (Language::English, SettingsTitle) => "Settings",
         (Language::English, LanguageHeading) => "Language",
@@ -303,6 +325,7 @@ pub fn text(lang: Language, msg: Msg) -> &'static str {
         (Language::Nederlands, PrayerDownloadFailed) => "Downloaden gebedstijden mislukt",
         (Language::Nederlands, Retrying) => "Opnieuw proberen...",
         (Language::Nederlands, PrayerDataMissing) => "Gebedsgegevens ontbreken, vernieuwen...",
+        (Language::Nederlands, WaitingForCloud) => "Wachten op cloud...",
         (Language::Nederlands, NextPrayer) => "VOLGEND GEBED:",
         (Language::Nederlands, SettingsTitle) => "Instellingen",
         (Language::Nederlands, LanguageHeading) => "Taal",
@@ -370,7 +393,9 @@ mod tests {
     fn u8_round_trip_is_stable() {
         for lang in Language::ALL {
             assert_eq!(Language::from_u8(lang.to_u8()), lang);
+            assert_eq!(Language::from_code(lang.as_code()), Some(lang));
         }
+        assert_eq!(Language::from_code("xx"), None);
     }
 
     #[test]
@@ -419,6 +444,7 @@ mod tests {
             Msg::PrayerDownloadFailed,
             Msg::Retrying,
             Msg::PrayerDataMissing,
+            Msg::WaitingForCloud,
             Msg::NextPrayer,
             Msg::SettingsTitle,
             Msg::LanguageHeading,

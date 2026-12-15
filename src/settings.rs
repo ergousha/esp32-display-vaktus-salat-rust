@@ -1,23 +1,19 @@
-//! Persists the user's UI settings (language + header date mode) to NVS flash
-//! so they survive reboots. Mirrors the open/load/save pattern in
-//! [`crate::cache`] and [`crate::touch_calibration`], but stores each value as
-//! a single `u8` rather than JSON — the Xtensa `serde_json`-float codegen bug
-//! called out in the touch-calibration module is a non-issue for plain bytes,
-//! and two enum discriminants don't need a serializer.
+//! Persists the user's UI settings (language + header date mode) and offline
+//! `local_dirty` shadow-sync flags to NVS flash so they survive reboots.
 
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 
+use namaz_vakti_logic::cloud::{DateMode, LocalDirty};
 use namaz_vakti_logic::language::Language;
-
-use crate::DateMode;
 
 const NAMESPACE: &str = "settings";
 const KEY_LANG: &str = "lang";
 const KEY_DATEMODE: &str = "datemode";
+const KEY_DIRTY: &str = "dirty";
 
 /// The persisted UI settings, loaded once at boot and updated from the settings
-/// screen.
-#[derive(Clone, Copy, Debug)]
+/// screen or remote `vaktus` shadow deltas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub language: Language,
     pub date_mode: DateMode,
@@ -34,8 +30,7 @@ impl Default for Settings {
     }
 }
 
-/// Opens (creating if needed) the `settings` NVS namespace. Mirrors
-/// [`crate::cache::open`].
+/// Opens (creating if needed) the `settings` NVS namespace.
 pub fn open(nvs: EspDefaultNvsPartition) -> anyhow::Result<EspNvs<NvsDefault>> {
     Ok(EspNvs::new(nvs, NAMESPACE, true)?)
 }
@@ -66,6 +61,33 @@ pub fn save_date_mode(nvs: &EspNvs<NvsDefault>, date_mode: DateMode) {
     if let Err(e) = nvs.set_u8(KEY_DATEMODE, date_mode.to_u8()) {
         log::warn!("Failed to persist date mode to NVS: {e:?}");
     }
+}
+
+/// Loads the bitmask of config fields modified locally on-device that still
+/// need to clear any stale `desired.config.<field>` on AWS IoT.
+pub fn load_dirty(nvs: &EspNvs<NvsDefault>) -> LocalDirty {
+    read_u8(nvs, KEY_DIRTY)
+        .map(LocalDirty::from_u8)
+        .unwrap_or_default()
+}
+
+/// Persists the `local_dirty` bitmask (single byte).
+pub fn save_dirty(nvs: &EspNvs<NvsDefault>, dirty: LocalDirty) {
+    if let Err(e) = nvs.set_u8(KEY_DIRTY, dirty.to_u8()) {
+        log::warn!("Failed to persist local_dirty to NVS: {e:?}");
+    }
+}
+
+/// Merges `added` into the stored `local_dirty` flags and returns the merged set.
+pub fn mark_dirty(nvs: &EspNvs<NvsDefault>, added: LocalDirty) -> LocalDirty {
+    let merged = load_dirty(nvs).merge(added);
+    save_dirty(nvs, merged);
+    merged
+}
+
+/// Clears all `local_dirty` flags once the shadow update has been sent.
+pub fn clear_dirty(nvs: &EspNvs<NvsDefault>) {
+    save_dirty(nvs, LocalDirty::default());
 }
 
 fn read_u8(nvs: &EspNvs<NvsDefault>, key: &str) -> Option<u8> {
