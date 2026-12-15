@@ -8,3 +8,8 @@
 /certs/claim.crt.pem
 /certs/claim.private.key
 /aws-env.sh
+/cloud/.terraform
+/cloud/.build
+/cloud/lambda/vaktus_cloud/bootstrap
+/cloud/*.tfstate
+/cloud/*.tfstate.*

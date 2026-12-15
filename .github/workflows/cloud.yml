@@ -1,0 +1,106 @@
+name: Cloud CI
+
+on:
+  push:
+    branches: [ main, develop ]
+    paths:
+      - 'cloud/**'
+      - 'testdata/**'
+      - 'Cargo.toml'
+      - '.github/workflows/cloud.yml'
+  pull_request:
+    branches: [ main, develop ]
+    paths:
+      - 'cloud/**'
+      - 'testdata/**'
+      - 'Cargo.toml'
+      - '.github/workflows/cloud.yml'
+
+permissions: {}
+
+concurrency:
+  group: cloud-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go Lambda Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: cloud
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: cloud/go.mod
+          cache: true
+          cache-dependency-path: cloud/go.sum
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "$unformatted"
+            gofmt -d .
+            exit 1
+          fi
+
+      - name: Run tests
+        run: go test -v -race ./...
+
+  terraform:
+    name: cloud/ Terraform & Policies
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read SDK revision from Cargo.toml
+        id: sdk
+        shell: python3 {0}
+        run: |
+          import os, re, tomllib
+          rev = tomllib.load(open("Cargo.toml", "rb"))["dependencies"]["device-sdk"]["rev"]
+          assert re.fullmatch(r"[0-9a-f]{40}", rev), rev
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"rev={rev}\n")
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ergousha/iot-device-sdk
+          ref: ${{ steps.sdk.outputs.rev }}
+          path: .sdk
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.1
+
+      - name: Format and validate
+        working-directory: cloud
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+
+      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: v0.64.0
+
+      - name: tflint (platform policies)
+        working-directory: cloud
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TFLINT_OPA_POLICY_DIR: ${{ github.workspace }}/.sdk/tflint/policies
+        run: |
+          tflint --init
+          tflint --format compact

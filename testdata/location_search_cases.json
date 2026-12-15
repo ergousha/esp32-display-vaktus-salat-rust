@@ -1,0 +1,162 @@
+{
+  "description": "Shared location search test cases for Turkish/Latin diacritic folding, case-insensitive substring matching, English-name fallback, order preservation, and limit truncation.",
+  "cases": [
+    {
+      "name": "ascii_query_matches_turkish_diacritics",
+      "entries": [
+        { "id": "503", "name": "AĞRI", "name_en": "AGRI" },
+        { "id": "539", "name": "İSTANBUL", "name_en": "ISTANBUL" },
+        { "id": "565", "name": "ŞANLIURFA", "name_en": "SANLIURFA" },
+        { "id": "520", "name": "ÇANAKKALE", "name_en": "CANAKKALE" },
+        { "id": "533", "name": "IĞDIR", "name_en": "IGDIR" }
+      ],
+      "query": "agri",
+      "limit": 7,
+      "expected": [["503", "AĞRI"]],
+      "truncated": false
+    },
+    {
+      "name": "turkish_dotted_and_dotless_i_fold_equally",
+      "entries": [
+        { "id": "539", "name": "İSTANBUL", "name_en": "ISTANBUL" },
+        { "id": "533", "name": "IĞDIR", "name_en": "IGDIR" },
+        { "id": "532", "name": "ISPARTA", "name_en": "ISPARTA" }
+      ],
+      "query": "igdir",
+      "limit": 7,
+      "expected": [["533", "IĞDIR"]],
+      "truncated": false
+    },
+    {
+      "name": "substring_match_case_insensitive",
+      "entries": [
+        { "id": "539", "name": "İSTANBUL", "name_en": "ISTANBUL" },
+        { "id": "506", "name": "ANKARA", "name_en": "ANKARA" }
+      ],
+      "query": "STAN",
+      "limit": 7,
+      "expected": [["539", "İSTANBUL"]],
+      "truncated": false
+    },
+    {
+      "name": "turkish_cedilla_and_umlauts_without_english_name",
+      "entries": [
+        { "id": "1", "name": "ÖDEMİŞ", "name_en": "" },
+        { "id": "2", "name": "ÜSKÜDAR", "name_en": "" },
+        { "id": "3", "name": "ÇEŞME", "name_en": "" }
+      ],
+      "query": "odemis",
+      "limit": 7,
+      "expected": [["1", "ÖDEMİŞ"]],
+      "truncated": false
+    },
+    {
+      "name": "european_diacritics_fold_to_ascii",
+      "entries": [
+        { "id": "10", "name": "MÜNCHEN", "name_en": "" },
+        { "id": "11", "name": "ZÜRICH", "name_en": "" },
+        { "id": "12", "name": "MALMÖ", "name_en": "" },
+        { "id": "13", "name": "ÅRHUS", "name_en": "" },
+        { "id": "14", "name": "MONTRÉAL", "name_en": "" },
+        { "id": "15", "name": "ESPAÑA", "name_en": "" }
+      ],
+      "query": "montreal",
+      "limit": 7,
+      "expected": [["14", "MONTRÉAL"]],
+      "truncated": false
+    },
+    {
+      "name": "matches_english_name_fallback",
+      "entries": [
+        { "id": "4", "name": "HOLLANDA", "name_en": "NETHERLANDS" },
+        { "id": "2", "name": "TÜRKİYE", "name_en": "TURKEY" }
+      ],
+      "query": "nether",
+      "limit": 7,
+      "expected": [["4", "HOLLANDA"]],
+      "truncated": false
+    },
+    {
+      "name": "trims_trailing_whitespace_on_display_name",
+      "entries": [
+        { "id": "13801", "name": "ALBERGEN ", "name_en": "ALBERGEN " },
+        { "id": "13877", "name": "HAARLEM", "name_en": "HAARLEM" }
+      ],
+      "query": "alberg",
+      "limit": 7,
+      "expected": [["13801", "ALBERGEN"]],
+      "truncated": false
+    },
+    {
+      "name": "preserves_order_and_truncates_at_limit",
+      "entries": [
+        { "id": "1", "name": "ALKMAAR", "name_en": "ALKMAAR" },
+        { "id": "2", "name": "ALMELO", "name_en": "ALMELO" },
+        { "id": "3", "name": "ALMERE", "name_en": "ALMERE" },
+        { "id": "4", "name": "HAARLEM", "name_en": "HAARLEM" }
+      ],
+      "query": "al",
+      "limit": 2,
+      "expected": [
+        ["1", "ALKMAAR"],
+        ["2", "ALMELO"]
+      ],
+      "truncated": true
+    },
+    {
+      "name": "exact_limit_match_is_not_truncated",
+      "entries": [
+        { "id": "1", "name": "ALKMAAR", "name_en": "ALKMAAR" },
+        { "id": "2", "name": "ALMELO", "name_en": "ALMELO" },
+        { "id": "4", "name": "HAARLEM", "name_en": "HAARLEM" }
+      ],
+      "query": "al",
+      "limit": 2,
+      "expected": [
+        ["1", "ALKMAAR"],
+        ["2", "ALMELO"]
+      ],
+      "truncated": false
+    },
+    {
+      "name": "empty_or_whitespace_query_returns_first_limit_items",
+      "entries": [
+        { "id": "1", "name": "A", "name_en": "A" },
+        { "id": "2", "name": "B", "name_en": "B" },
+        { "id": "3", "name": "C", "name_en": "C" }
+      ],
+      "query": "   ",
+      "limit": 2,
+      "expected": [
+        ["1", "A"],
+        ["2", "B"]
+      ],
+      "truncated": true
+    },
+    {
+      "name": "no_match_returns_empty_not_truncated",
+      "entries": [
+        { "id": "13877", "name": "HAARLEM", "name_en": "HAARLEM" }
+      ],
+      "query": "xyz",
+      "limit": 7,
+      "expected": [],
+      "truncated": false
+    },
+    {
+      "name": "haarlem_query_finds_haarlem_and_haarlemmermeer",
+      "entries": [
+        { "id": "13877", "name": "HAARLEM", "name_en": "HAARLEM" },
+        { "id": "13878", "name": "HAARLEMMERMEER", "name_en": "HAARLEMMERMEER" },
+        { "id": "13801", "name": "AMSTERDAM", "name_en": "AMSTERDAM" }
+      ],
+      "query": "haar",
+      "limit": 7,
+      "expected": [
+        ["13877", "HAARLEM"],
+        ["13878", "HAARLEMMERMEER"]
+      ],
+      "truncated": false
+    }
+  ]
+}
