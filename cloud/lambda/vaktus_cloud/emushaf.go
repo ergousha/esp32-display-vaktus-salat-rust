@@ -17,7 +17,7 @@ const (
 	emushafUserAgent      = "vaktus-cloud/1.0 (+https://github.com/ergousha/esp32-display-vaktus-salat-rust)"
 	emushafTimeout        = 5 * time.Second
 	maxUpstreamBodyBytes  = 512 * 1024
-	prayerPackVersion     = 1
+	prayerPackVersion     = 2
 )
 
 var numericIDPattern = regexp.MustCompile(`^[0-9]{1,8}$`)
@@ -27,12 +27,13 @@ func IsValidID(id string) bool {
 	return numericIDPattern.MatchString(id)
 }
 
-// PrayerDayRow matches the compact 8-element JSON tuple expected by the ESP32 firmware:
-// [MiladiTarihKisa, HicriTarihKisa, Imsak, Ogle, Ikindi, Aksam, Yatsi, tz_offset_min].
+// PrayerDayRow matches the compact 9-element JSON tuple expected by the ESP32 firmware:
+// [MiladiTarihKisa, HicriTarihKisa, Imsak, Gunes, Ogle, Ikindi, Aksam, Yatsi, tz_offset_min].
 type PrayerDayRow struct {
 	Date        string
 	HijriDate   string
 	Imsak       string
+	Gunes       string
 	Ogle        string
 	Ikindi      string
 	Aksam       string
@@ -45,6 +46,7 @@ func (r PrayerDayRow) MarshalJSON() ([]byte, error) {
 		r.Date,
 		r.HijriDate,
 		r.Imsak,
+		r.Gunes,
 		r.Ogle,
 		r.Ikindi,
 		r.Aksam,
@@ -58,17 +60,17 @@ func (r *PrayerDayRow) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	if len(raw) != 8 {
-		return fmt.Errorf("expected 8 elements in prayer day row, got %d", len(raw))
+	if len(raw) != 9 {
+		return fmt.Errorf("expected 9 elements in prayer day row, got %d", len(raw))
 	}
-	fields := []*string{&r.Date, &r.HijriDate, &r.Imsak, &r.Ogle, &r.Ikindi, &r.Aksam, &r.Yatsi}
+	fields := []*string{&r.Date, &r.HijriDate, &r.Imsak, &r.Gunes, &r.Ogle, &r.Ikindi, &r.Aksam, &r.Yatsi}
 	for i, dst := range fields {
 		if err := json.Unmarshal(raw[i], dst); err != nil {
 			return fmt.Errorf("row[%d]: %w", i, err)
 		}
 	}
-	if err := json.Unmarshal(raw[7], &r.TZOffsetMin); err != nil {
-		return fmt.Errorf("row[7]: %w", err)
+	if err := json.Unmarshal(raw[8], &r.TZOffsetMin); err != nil {
+		return fmt.Errorf("row[8]: %w", err)
 	}
 	return nil
 }
@@ -95,6 +97,7 @@ type emushafPrayerDay struct {
 	MiladiTarihUzunIso8601 string `json:"MiladiTarihUzunIso8601"`
 	HicriTarihKisa         string `json:"HicriTarihKisa"`
 	Imsak                  string `json:"Imsak"`
+	Gunes                  string `json:"Gunes"`
 	Ogle                   string `json:"Ogle"`
 	Ikindi                 string `json:"Ikindi"`
 	Aksam                  string `json:"Aksam"`
@@ -239,6 +242,7 @@ func buildPrayerPack(districtID string, raw []byte) (PrayerPack, error) {
 			Date:        strings.TrimSpace(d.MiladiTarihKisa),
 			HijriDate:   strings.TrimSpace(d.HicriTarihKisa),
 			Imsak:       strings.TrimSpace(d.Imsak),
+			Gunes:       strings.TrimSpace(d.Gunes),
 			Ogle:        strings.TrimSpace(d.Ogle),
 			Ikindi:      strings.TrimSpace(d.Ikindi),
 			Aksam:       strings.TrimSpace(d.Aksam),

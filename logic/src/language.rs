@@ -7,6 +7,8 @@
 //! language is written in a Latin script, so all of them render with the same
 //! ISO 8859-9 mono fonts.
 
+use crate::planetary_hours::{Planet, PlanetNature};
+
 /// The UI languages the dashboard can render in.
 ///
 /// [`Self::to_u8`] is the single-byte value persisted to NVS (see the
@@ -134,6 +136,14 @@ pub enum Msg {
     WaitingForCloud,
     // Dashboard
     NextPrayer,
+    // Planetary Hours screen
+    PlanetaryDay,
+    PlanetaryNight,
+    PlanetaryHourUnit,
+    PlanetaryDayOf,
+    PlanetaryMinLeft,
+    SunriseLabel,
+    SunsetLabel,
     // Settings screen
     SettingsTitle,
     LanguageHeading,
@@ -205,6 +215,13 @@ pub fn text(lang: Language, msg: Msg) -> &'static str {
         (Language::Turkish, PrayerDataMissing) => "Namaz vakti verisi eksik, yenileniyor...",
         (Language::Turkish, WaitingForCloud) => "Bulut bekleniyor...",
         (Language::Turkish, NextPrayer) => "SIRADAKİ VAKİT:",
+        (Language::Turkish, PlanetaryDay) => "GÜNDÜZ",
+        (Language::Turkish, PlanetaryNight) => "GECE",
+        (Language::Turkish, PlanetaryHourUnit) => "SAAT",
+        (Language::Turkish, PlanetaryDayOf) => "GÜNÜ",
+        (Language::Turkish, PlanetaryMinLeft) => "dk kaldı",
+        (Language::Turkish, SunriseLabel) => "DOĞUŞ",
+        (Language::Turkish, SunsetLabel) => "BATIŞ",
         (Language::Turkish, SettingsTitle) => "Ayarlar",
         (Language::Turkish, LanguageHeading) => "Dil",
         (Language::Turkish, DateHeading) => "Tarih",
@@ -266,6 +283,13 @@ pub fn text(lang: Language, msg: Msg) -> &'static str {
         (Language::English, PrayerDataMissing) => "Prayer data missing, refreshing...",
         (Language::English, WaitingForCloud) => "Waiting for cloud...",
         (Language::English, NextPrayer) => "NEXT PRAYER:",
+        (Language::English, PlanetaryDay) => "DAY",
+        (Language::English, PlanetaryNight) => "NIGHT",
+        (Language::English, PlanetaryHourUnit) => "HOUR",
+        (Language::English, PlanetaryDayOf) => "DAY",
+        (Language::English, PlanetaryMinLeft) => "min left",
+        (Language::English, SunriseLabel) => "RISE",
+        (Language::English, SunsetLabel) => "SET",
         (Language::English, SettingsTitle) => "Settings",
         (Language::English, LanguageHeading) => "Language",
         (Language::English, DateHeading) => "Date",
@@ -327,6 +351,13 @@ pub fn text(lang: Language, msg: Msg) -> &'static str {
         (Language::Nederlands, PrayerDataMissing) => "Gebedsgegevens ontbreken, vernieuwen...",
         (Language::Nederlands, WaitingForCloud) => "Wachten op cloud...",
         (Language::Nederlands, NextPrayer) => "VOLGEND GEBED:",
+        (Language::Nederlands, PlanetaryDay) => "DAG",
+        (Language::Nederlands, PlanetaryNight) => "NACHT",
+        (Language::Nederlands, PlanetaryHourUnit) => "UUR",
+        (Language::Nederlands, PlanetaryDayOf) => "DAG",
+        (Language::Nederlands, PlanetaryMinLeft) => "min over",
+        (Language::Nederlands, SunriseLabel) => "OP",
+        (Language::Nederlands, SunsetLabel) => "ONDER",
         (Language::Nederlands, SettingsTitle) => "Instellingen",
         (Language::Nederlands, LanguageHeading) => "Taal",
         (Language::Nederlands, DateHeading) => "Datum",
@@ -382,6 +413,75 @@ pub fn language_label(lang: Language) -> &'static str {
         Language::Turkish => "Türkçe",
         Language::English => "English",
         Language::Nederlands => "Nederlands",
+    }
+}
+
+/// Primary planet name for display (classical Turkish names in Turkish, standard
+/// names in English and Dutch).
+pub fn planet_name(lang: Language, planet: Planet) -> &'static str {
+    match (lang, planet) {
+        (Language::Turkish, Planet::Sun) => "ŞEMS",
+        (Language::Turkish, Planet::Moon) => "KAMER",
+        (Language::Turkish, Planet::Mars) => "MERİH",
+        (Language::Turkish, Planet::Mercury) => "UTARİD",
+        (Language::Turkish, Planet::Jupiter) => "MÜŞTERİ",
+        (Language::Turkish, Planet::Venus) => "ZÜHRE",
+        (Language::Turkish, Planet::Saturn) => "ZUHAL",
+        (Language::English, Planet::Sun) => "SUN",
+        (Language::English, Planet::Moon) => "MOON",
+        (Language::English, Planet::Mars) => "MARS",
+        (Language::English, Planet::Mercury) => "MERCURY",
+        (Language::English, Planet::Jupiter) => "JUPITER",
+        (Language::English, Planet::Venus) => "VENUS",
+        (Language::English, Planet::Saturn) => "SATURN",
+        (Language::Nederlands, Planet::Sun) => "ZON",
+        (Language::Nederlands, Planet::Moon) => "MAAN",
+        (Language::Nederlands, Planet::Mars) => "MARS",
+        (Language::Nederlands, Planet::Mercury) => "MERCURIUS",
+        (Language::Nederlands, Planet::Jupiter) => "JUPITER",
+        (Language::Nederlands, Planet::Venus) => "VENUS",
+        (Language::Nederlands, Planet::Saturn) => "SATURNUS",
+    }
+}
+
+/// Optional modern subtitle paired with classical names in Turkish.
+pub fn planet_subtitle(lang: Language, planet: Planet) -> Option<&'static str> {
+    if lang != Language::Turkish {
+        return None;
+    }
+    Some(match planet {
+        Planet::Sun => "GÜNEŞ",
+        Planet::Moon => "AY",
+        Planet::Mars => "MARS",
+        Planet::Mercury => "MERKÜR",
+        Planet::Jupiter => "JÜPİTER",
+        Planet::Venus => "VENÜS",
+        Planet::Saturn => "SATÜRN",
+    })
+}
+
+/// Compact planet name guaranteed to fit inside an 88px footer card alongside
+/// the 1-2 digit hour prefix (e.g. `"12. MERK."` / `"4. ŞEMS"`).
+pub fn planet_short_name(lang: Language, planet: Planet) -> &'static str {
+    match (lang, planet) {
+        (Language::Nederlands, Planet::Mercury) => "MERK.",
+        (Language::Nederlands, Planet::Saturn) => "SAT.",
+        _ => planet_name(lang, planet),
+    }
+}
+
+/// Localized astrological nature label (`Sa'd` / `Memzuç` / `Nahs`).
+pub fn planet_nature_label(lang: Language, nature: PlanetNature) -> &'static str {
+    match (lang, nature) {
+        (Language::Turkish, PlanetNature::Benefic) => "SA'D",
+        (Language::Turkish, PlanetNature::Mixed) => "MEMZUÇ",
+        (Language::Turkish, PlanetNature::Malefic) => "NAHS",
+        (Language::English, PlanetNature::Benefic) => "BENEFIC",
+        (Language::English, PlanetNature::Mixed) => "MIXED",
+        (Language::English, PlanetNature::Malefic) => "MALEFIC",
+        (Language::Nederlands, PlanetNature::Benefic) => "GUNSTIG",
+        (Language::Nederlands, PlanetNature::Mixed) => "GEMENGD",
+        (Language::Nederlands, PlanetNature::Malefic) => "ONGUNSTIG",
     }
 }
 
@@ -446,6 +546,13 @@ mod tests {
             Msg::PrayerDataMissing,
             Msg::WaitingForCloud,
             Msg::NextPrayer,
+            Msg::PlanetaryDay,
+            Msg::PlanetaryNight,
+            Msg::PlanetaryHourUnit,
+            Msg::PlanetaryDayOf,
+            Msg::PlanetaryMinLeft,
+            Msg::SunriseLabel,
+            Msg::SunsetLabel,
             Msg::SettingsTitle,
             Msg::LanguageHeading,
             Msg::DateHeading,
@@ -495,6 +602,23 @@ mod tests {
         for lang in Language::ALL {
             for &m in &msgs {
                 assert!(!text(lang, m).is_empty(), "empty {:?} for {:?}", m, lang);
+            }
+        }
+    }
+
+    #[test]
+    fn planet_labels_resolve_and_short_names_fit_footer_cards() {
+        for lang in Language::ALL {
+            for planet in Planet::CHALDEAN {
+                assert!(!planet_name(lang, planet).is_empty());
+                let short = planet_short_name(lang, planet);
+                assert!(!short.is_empty());
+                // "12. " (4 chars) + short name must fit inside an 88px card at 7px/char.
+                assert!(
+                    short.chars().count() <= 7,
+                    "short name {short:?} too wide for {lang:?}/{planet:?}"
+                );
+                assert!(!planet_nature_label(lang, planet.nature()).is_empty());
             }
         }
     }

@@ -34,7 +34,7 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 }
 
 /// 0 = Sunday, ..., 6 = Saturday. Day 0 (1970-01-01) was a Thursday.
-fn weekday_from_days(days: i64) -> i64 {
+pub fn weekday_from_days(days: i64) -> i64 {
     (days + 4).rem_euclid(7)
 }
 
