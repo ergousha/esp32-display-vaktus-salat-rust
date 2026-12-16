@@ -34,11 +34,11 @@ pub const MAX_BRIGHTNESS_PERCENT: u8 = 100;
 pub const DEFAULT_DAY_PERCENT: u8 = 100;
 
 /// Default perceived brightness during the 2-hour post-sunset evening window
-/// (~53% linear PWM duty at gamma 2.2).
+/// (~50% linear PWM duty at gamma 2.2 with the 2% floor).
 pub const DEFAULT_EVENING_PERCENT: u8 = 75;
 
 /// Default perceived brightness at night (`[sunset + 2h, next sunrise)`,
-/// ~22% linear PWM duty at gamma 2.2).
+/// ~19% linear PWM duty at gamma 2.2 with the 2% floor).
 pub const DEFAULT_NIGHT_PERCENT: u8 = 50;
 
 /// Default perceived brightness when `auto_dim` is disabled.
@@ -51,9 +51,14 @@ pub const BRIGHTNESS_STEP_PERCENT: u8 = 5;
 /// brightness (2 physical hours in UTC seconds).
 pub const POST_SUNSET_GRACE_SECS: i64 = 2 * 3600;
 
-/// Power-law exponent mapping perceived brightness `[0.0, 1.0]` to linear LED
-/// PWM duty cycle (`duty = perceived^gamma * max_duty`).
+/// Power-law exponent mapping normalized perceived brightness `[0.0, 1.0]` to
+/// linear LED PWM duty across `[min_duty, max_duty]`.
 pub const PERCEPTUAL_GAMMA: f32 = 2.2;
+
+/// Minimum linear PWM duty expressed as `max_duty / MIN_LINEAR_DUTY_DIVISOR`
+/// (2% duty, ~4 µs pulse at 5 kHz) so the panel's backlight transistor always
+/// conducts cleanly at `MIN_BRIGHTNESS_PERCENT` instead of appearing off.
+pub const MIN_LINEAR_DUTY_DIVISOR: u32 = 50;
 
 /// Active phase of the automatic sunrise/sunset backlight schedule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,8 +214,9 @@ pub fn target_percent(days: &[DayTimes], now_epoch: i64, config: &BacklightConfi
 }
 
 /// Maps a perceived brightness percentage (`10..=100`, clamped) to a linear
-/// LEDC PWM duty value in `1..=max_duty` (or `0` only if `max_duty == 0`) using
-/// [`PERCEPTUAL_GAMMA`].
+/// LEDC PWM duty value in `min_duty..=max_duty` (or `0` only if `max_duty == 0`)
+/// using [`PERCEPTUAL_GAMMA`] over a guaranteed 2% linear duty floor
+/// ([`MIN_LINEAR_DUTY_DIVISOR`]).
 pub fn perceived_percent_to_duty(percent: u8, max_duty: u32) -> u32 {
     if max_duty == 0 {
         return 0;
@@ -219,9 +225,14 @@ pub fn perceived_percent_to_duty(percent: u8, max_duty: u32) -> u32 {
     if clamped == MAX_BRIGHTNESS_PERCENT {
         return max_duty;
     }
-    let norm = f32::from(clamped) / 100.0;
-    let duty = (norm.powf(PERCEPTUAL_GAMMA) * max_duty as f32).round() as u32;
-    duty.clamp(1, max_duty)
+    let min_duty = (max_duty / MIN_LINEAR_DUTY_DIVISOR).clamp(1, max_duty);
+    if clamped == MIN_BRIGHTNESS_PERCENT {
+        return min_duty;
+    }
+    let span = f32::from(MAX_BRIGHTNESS_PERCENT - MIN_BRIGHTNESS_PERCENT);
+    let t = f32::from(clamped - MIN_BRIGHTNESS_PERCENT) / span;
+    let duty = min_duty + (t.powf(PERCEPTUAL_GAMMA) * (max_duty - min_duty) as f32).round() as u32;
+    duty.clamp(min_duty, max_duty)
 }
 
 #[cfg(test)]
@@ -446,26 +457,30 @@ mod tests {
     #[test]
     fn gamma_mapping_is_monotonic_and_respects_floor() {
         let max_duty = 4096; // 12-bit LEDC
+        let min_duty = max_duty / MIN_LINEAR_DUTY_DIVISOR; // 81 (~2.0% linear)
         assert_eq!(perceived_percent_to_duty(100, max_duty), 4096);
-        // 75% perceived -> ~53.1% linear -> 2175 / 4096
+        // 75% perceived -> ~50% linear -> ~2048 / 4096
         let eve = perceived_percent_to_duty(75, max_duty);
-        assert!((2160..=2190).contains(&eve), "got {eve}");
-        // 50% perceived -> ~21.8% linear -> 891 / 4096
+        assert!((2030..=2070).contains(&eve), "got {eve}");
+        // 50% perceived -> ~18.6% linear -> ~761 / 4096
         let night = perceived_percent_to_duty(50, max_duty);
-        assert!((880..=905).contains(&night), "got {night}");
-        // 10% perceived -> ~0.63% linear -> 26 / 4096 (strictly > 0)
+        assert!((745..=775).contains(&night), "got {night}");
+        // 10% perceived -> guaranteed 2% linear floor (81 / 4096, ~4 us at 5 kHz)
         let floor = perceived_percent_to_duty(10, max_duty);
-        assert!(floor >= 1 && floor < night, "got {floor}");
+        assert_eq!(floor, min_duty);
+        assert!(floor < night);
+        // 15% perceived rises strictly above the 10% floor (no flat dead zone)
+        assert!(perceived_percent_to_duty(15, max_duty) > floor);
         // Clamping below 10% matches 10% floor, above 100% matches max_duty.
         assert_eq!(perceived_percent_to_duty(0, max_duty), floor);
         assert_eq!(perceived_percent_to_duty(200, max_duty), max_duty);
         assert_eq!(perceived_percent_to_duty(50, 0), 0);
 
-        // Strictly non-decreasing across the full valid range.
+        // Strictly non-decreasing across the full valid range, never below floor.
         let mut prev = 0;
         for pct in MIN_BRIGHTNESS_PERCENT..=MAX_BRIGHTNESS_PERCENT {
             let d = perceived_percent_to_duty(pct, max_duty);
-            assert!(d >= prev && d >= 1 && d <= max_duty);
+            assert!(d >= prev && d >= min_duty && d <= max_duty);
             prev = d;
         }
     }

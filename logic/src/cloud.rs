@@ -307,16 +307,18 @@ impl LocationDelta {
 
 /// Partial backlight leaf fields from an AWS IoT shadow delta.
 ///
-/// Percentages are parsed as `i32` so out-of-range remote values (e.g. `0` or
-/// `150`) are reported as validation errors in [`AppliedDelta::errors`] rather
-/// than failing deserialization of the entire shadow delta.
+/// Each field is captured as a raw [`serde_json::Value`] so wrong JSON types
+/// (e.g. `"50"`, `50.5`, `"true"`, or out-of-range integers) are reported in
+/// [`AppliedDelta::errors`] without failing deserialization of the entire
+/// shadow delta or dropping sibling `language` / `date_mode` / `location`
+/// updates.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct BacklightDelta {
-    pub auto_dim: Option<bool>,
-    pub day: Option<i32>,
-    pub evening: Option<i32>,
-    pub night: Option<i32>,
-    pub manual: Option<i32>,
+    pub auto_dim: Option<Value>,
+    pub day: Option<Value>,
+    pub evening: Option<Value>,
+    pub night: Option<Value>,
+    pub manual: Option<Value>,
 }
 
 impl BacklightDelta {
@@ -409,24 +411,34 @@ impl DesiredConfigDelta {
             if !bl_delta.is_empty() {
                 let current = current_backlight.sanitized();
                 let mut merged = current;
-                if let Some(auto_dim) = bl_delta.auto_dim {
-                    merged.auto_dim = auto_dim;
+                if let Some(ref raw_auto) = bl_delta.auto_dim {
+                    match raw_auto.as_bool() {
+                        Some(auto_dim) => merged.auto_dim = auto_dim,
+                        None => out
+                            .errors
+                            .push(format!("invalid_backlight_auto_dim:{raw_auto}")),
+                    }
                 }
-                apply_backlight_percent(bl_delta.day, "day", &mut merged.day, &mut out.errors);
                 apply_backlight_percent(
-                    bl_delta.evening,
+                    bl_delta.day.as_ref(),
+                    "day",
+                    &mut merged.day,
+                    &mut out.errors,
+                );
+                apply_backlight_percent(
+                    bl_delta.evening.as_ref(),
                     "evening",
                     &mut merged.evening,
                     &mut out.errors,
                 );
                 apply_backlight_percent(
-                    bl_delta.night,
+                    bl_delta.night.as_ref(),
                     "night",
                     &mut merged.night,
                     &mut out.errors,
                 );
                 apply_backlight_percent(
-                    bl_delta.manual,
+                    bl_delta.manual.as_ref(),
                     "manual",
                     &mut merged.manual,
                     &mut out.errors,
@@ -442,17 +454,21 @@ impl DesiredConfigDelta {
 }
 
 fn apply_backlight_percent(
-    candidate: Option<i32>,
+    candidate: Option<&Value>,
     field: &str,
     target: &mut u8,
     errors: &mut Vec<String>,
 ) {
     if let Some(raw) = candidate {
-        if (i32::from(MIN_BRIGHTNESS_PERCENT)..=i32::from(MAX_BRIGHTNESS_PERCENT)).contains(&raw) {
-            *target = raw as u8;
-        } else {
-            errors.push(format!("invalid_backlight_{field}:{raw}"));
+        if let Some(val) = raw.as_i64() {
+            if (i64::from(MIN_BRIGHTNESS_PERCENT)..=i64::from(MAX_BRIGHTNESS_PERCENT))
+                .contains(&val)
+            {
+                *target = val as u8;
+                return;
+            }
         }
+        errors.push(format!("invalid_backlight_{field}:{raw}"));
     }
 }
 
@@ -664,6 +680,47 @@ mod tests {
                 "invalid_backlight_day:150",
                 "invalid_backlight_evening:5",
                 "invalid_backlight_night:-10",
+            ]
+        );
+
+        // Wrong JSON types (string, float, stringified bool, >i32) must not
+        // fail deserialization of the entire delta or drop valid siblings.
+        let mistyped_payload = br#"{
+            "state": {
+                "config": {
+                    "language": "en",
+                    "backlight": {
+                        "auto_dim": "true",
+                        "day": "50",
+                        "evening": 50.5,
+                        "night": 99999999999,
+                        "manual": 60
+                    }
+                }
+            }
+        }"#;
+        let mistyped_delta = parse_shadow_delta(true, mistyped_payload).unwrap().unwrap();
+        let mistyped_applied = mistyped_delta.apply_delta(
+            Language::Turkish,
+            DateMode::Miladi,
+            &SelectedLocation::default_haarlem(),
+            BacklightConfig::default(),
+        );
+        assert_eq!(mistyped_applied.language, Some(Language::English));
+        assert_eq!(
+            mistyped_applied.backlight,
+            Some(BacklightConfig {
+                manual: 60,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            mistyped_applied.errors,
+            vec![
+                r#"invalid_backlight_auto_dim:"true""#,
+                r#"invalid_backlight_day:"50""#,
+                "invalid_backlight_evening:50.5",
+                "invalid_backlight_night:99999999999",
             ]
         );
     }

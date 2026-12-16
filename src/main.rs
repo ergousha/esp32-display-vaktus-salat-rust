@@ -614,6 +614,12 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
+        // Flush any deferred backlight fade once the previous hardware fade
+        // completes (non-blocking on classic ESP32).
+        if let Err(e) = backlight.poll() {
+            log::warn!("Backlight poll failed: {e:?}");
+        }
+
         // Touch is polled every iteration (fast) so taps feel responsive; the
         // heavier clock/refresh logic below only runs once a second. Tapping
         // the top-right gear icon opens Settings; tapping anywhere else on the
@@ -624,13 +630,24 @@ fn main() -> anyhow::Result<()> {
                     press_handled = true;
                     let (x, y) = calibration.to_screen(x_raw, y_raw);
                     if settings_screen::point_in_icon(x, y) {
-                        // Temporarily brighten when opening Settings in the
-                        // dark so menus and touch keyboards stay legible.
-                        let wake = backlight
-                            .current_percent()
-                            .max(backlight_logic::MAX_BRIGHTNESS_PERCENT);
-                        if let Err(e) = backlight.set_percent(wake, backlight::FADE_WAKE_MS) {
-                            log::warn!("Backlight wake fade failed: {e:?}");
+                        // Temporarily brighten to daytime level when opening
+                        // Settings during Evening/Night auto-dim so menus and
+                        // touch keyboards stay legible without overriding an
+                        // explicit Manual brightness setting.
+                        if settings.backlight.auto_dim
+                            && matches!(
+                                backlight_logic::resolve_phase(&days_data, now_epoch()),
+                                Some(
+                                    backlight_logic::BacklightPhase::Evening
+                                        | backlight_logic::BacklightPhase::Night
+                                )
+                            )
+                        {
+                            if let Err(e) = backlight
+                                .set_percent(settings.backlight.day, backlight::FADE_WAKE_MS)
+                            {
+                                log::warn!("Backlight wake fade failed: {e:?}");
+                            }
                         }
                         match run_settings_screen(
                             &mut display,
@@ -638,6 +655,7 @@ fn main() -> anyhow::Result<()> {
                             &calibration,
                             &settings_nvs,
                             &mut settings,
+                            &mut backlight,
                             &cloud,
                         )? {
                             SettingsExit::Back => {}
@@ -1332,12 +1350,14 @@ enum SettingsExit {
 /// Language / date-mode selections are applied immediately, persisted to NVS,
 /// and re-rendered so the whole screen reflects the new choice; tapping a
 /// system action returns the matching [`SettingsExit`] for the caller to run.
+#[allow(clippy::too_many_arguments)]
 fn run_settings_screen<D, SPI>(
     display: &mut BufferedDisplay<D>,
     touch: &mut Xpt2046<SPI>,
     calibration: &touch_calibration::Calibration,
     settings_nvs: &esp_idf_svc::nvs::EspNvs<esp_idf_svc::nvs::NvsDefault>,
     settings: &mut settings::Settings,
+    backlight: &mut backlight::Backlight<'_>,
     cloud: &cloud::CloudHandle,
 ) -> anyhow::Result<SettingsExit>
 where
@@ -1348,11 +1368,17 @@ where
     // Wait for the finger that opened the screen to lift before polling, so the
     // same press can't immediately trigger a control underneath the gear.
     while matches!(touch.is_touched(), Ok(true)) {
+        if let Err(e) = backlight.poll() {
+            log::warn!("Backlight poll failed in settings: {e:?}");
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
 
     let mut press_handled = false;
     loop {
+        if let Err(e) = backlight.poll() {
+            log::warn!("Backlight poll failed in settings: {e:?}");
+        }
         match touch.sample_position() {
             Ok(Some((x_raw, y_raw))) => {
                 if !press_handled {
