@@ -1,5 +1,13 @@
 # Vaktu's-Salât — ESP32 Rust Prayer Times Dashboard
 
+> **Ergousha IoT Platform member device (`vaktus`)**: This repository is a
+> member product of the [`ergousha/iot-platform`](https://github.com/ergousha/iot-platform)
+> AWS IoT platform, built on [`ergousha/iot-device-sdk`](https://github.com/ergousha/iot-device-sdk)
+> and following the product contract and structure codified in
+> [`ergousha/iot-device-template`](https://github.com/ergousha/iot-device-template).
+> See [Platform ecosystem & repository relationships](#platform-ecosystem--repository-relationships)
+> for how these repositories fit together.
+
 A `no_std`-free (std, ESP-IDF-based) Rust firmware for a 4.0" ESP32 TFT board
 that connects to WiFi, syncs the clock over NTP, receives a compact 32-day
 prayer-time pack over AWS IoT Core (sourced from
@@ -42,6 +50,74 @@ typed search at each level of the API hierarchy — country, then city, then
 on-screen keyboard as WiFi setup:
 
 ![Location search preview](docs/location-search-preview.png)
+
+## Platform ecosystem & repository relationships
+
+Vaktu's-Salât is not a standalone firmware project: it is registered as the
+**`vaktus`** member product on the **Ergousha IoT platform** (alongside sibling
+product `gateway`,
+[`ergousha/esp32-opcua-gateway-rust`](https://github.com/ergousha/esp32-opcua-gateway-rust)).
+Device identity, zero-touch provisioning, signed OTA rollouts, cost guardrails,
+CI/CD release automation, and the operator web portal are shared across four
+repositories:
+
+```mermaid
+flowchart TD
+    PLATFORM["ergousha/iot-platform<br/>Shared AWS IoT Core, ZTP hook & registry,<br/>OTA controller, CloudFront, guardrails, Portal"]
+    SDK["ergousha/iot-device-sdk<br/>device-sdk, platform-build, ergo CLI,<br/>firmware-release.yml, tflint OPA policies, PLATFORM.md"]
+    TEMPLATE["ergousha/iot-device-template<br/>Starter blueprint for new platform products<br/>(layout, platform.toml, workflows)"]
+    VAKTUS["ergousha/esp32-display-vaktus-salat-rust<br/>Member product: vaktus<br/>(ESP32 + ST7796S/XPT2046 + ATECC608B + cloud/)"]
+
+    PLATFORM -->|"products/vaktus.json: groups, template,<br/>OIDC role, SSM facts, OTA & Portal"| VAKTUS
+    SDK -->|"Cargo.toml rev pin: device-sdk & platform-build<br/>release.yml SHA pin & cloud/ OPA policies"| VAKTUS
+    TEMPLATE -.->|"Codifies shared layout & contract<br/>(vaktus predates template; start new products here)"| VAKTUS
+    VAKTUS -->|"Signed releases -> S3 + CloudFront<br/>cloud/ state & killable vaktus_* IoT rules"| PLATFORM
+    SDK -->|"PLATFORM.md contract & ergo product init"| PLATFORM
+    TEMPLATE -->|"Built on"| SDK
+```
+
+### Related repositories
+
+| Repository | Role in the ecosystem | How `vaktus` connects to it |
+| --- | --- | --- |
+| **[`ergousha/iot-platform`](https://github.com/ergousha/iot-platform)** *(local checkout often named `iot-platform-infra`)* | Shared Terraform-managed AWS serverless platform for Zero-Touch Fleet Provisioning (ZTP), automated canary→fleet OTA updates, cost-protection kill switch, and the operator web portal. | Registers this device in [`products/vaktus.json`](https://github.com/ergousha/iot-platform/blob/main/products/vaktus.json). Creates the `vaktus` provisioning template, fleet/canary/excluded thing groups (24 h canary soak), device & named-shadow policies (`platform` + `vaktus`), GitHub OIDC release role, SSM platform facts (`/iot-platform/products/vaktus/platform`), and CloudFront firmware distribution. Its cost guard also automatically disables/re-enables `vaktus_*` IoT rules from [`cloud/`](cloud/) on traffic trips. |
+| **[`ergousha/iot-device-sdk`](https://github.com/ergousha/iot-device-sdk)** | Device-side Rust crates, build-time validator, reusable GitHub Actions release pipeline, `cloud/` Terraform OPA policies, and the `ergo` bench CLI. | Pinned by commit SHA in [`Cargo.toml`](Cargo.toml) (`device-sdk` with features `atecc608` and `signed-only`, plus `platform-build` in [`build.rs`](build.rs)), in [`.github/workflows/release.yml`](.github/workflows/release.yml) (`firmware-release.yml`), and in [`.github/workflows/cloud.yml`](.github/workflows/cloud.yml) (`tflint/policies/`). The full platform contract lives in [`PLATFORM.md`](https://github.com/ergousha/iot-device-sdk/blob/2347097f8c52ad5acf68d2b3768890b412411df1/PLATFORM.md) (at the pinned SDK revision; latest on [`main`](https://github.com/ergousha/iot-device-sdk/blob/main/PLATFORM.md)). |
+| **[`ergousha/iot-device-template`](https://github.com/ergousha/iot-device-template)** | Canonical GitHub template for bootstrapping **new** ESP32/ESP32-S3 products onto the platform in under an hour with `ergo product init`. | `vaktus` predates the template as one of the platform's founding products and conforms to the same repository layout and platform contract the template codifies (`platform.toml`, `src/` + host-testable `logic/`, `keys/` + `certs/`, optional `cloud/`, and the reusable `release.yml` / `zizmor.yml` / `security-audit.yml` workflows). **Starting a new device product?** Use `iot-device-template` rather than forking this repository. |
+
+### How `vaktus` specializes the template contract
+
+While [`iot-device-template`](https://github.com/ergousha/iot-device-template)
+provides the baseline Wi-Fi + `nvs-soft-key` product skeleton, `vaktus` extends
+that structure with product-specific hardware and cloud capabilities while
+staying strictly inside [`PLATFORM.md`](https://github.com/ergousha/iot-device-sdk/blob/2347097f8c52ad5acf68d2b3768890b412411df1/PLATFORM.md):
+
+- **Hardware key storage (`atecc608`)**: uses an external ATECC608B secure
+  element (`key_storage = "atecc608"` in [`platform.toml`](platform.toml),
+  `device-sdk` feature `atecc608` + `espressif/esp-cryptoauthlib`) instead of
+  the template's default `nvs-soft-key`.
+- **Product named shadow (`vaktus`)**: syncs language, date mode, backlight
+  dimming settings, and location bidirectionally alongside the SDK-managed
+  `platform` shadow; owners can view and update `vaktus` desired state directly
+  from the `iot-platform` web portal.
+- **Product cloud backend ([`cloud/`](#cloud-backend-cloud))**: adds
+  `vaktus`-scoped Basic Ingest rules (`vaktus_prayers`, `vaktus_location`), an
+  SQS queue, a Go Lambda, and an S3 cache/archive bucket deployed to Terraform
+  state key `products/vaktus/cloud.tfstate` using SSM facts from
+  `/iot-platform/products/vaktus/platform` and validated against the SDK's
+  `tflint` OPA cost/security policies.
+
+### `vaktus` platform bindings
+
+| Binding | Value | Defined / managed in |
+| --- | --- | --- |
+| Product ID | `vaktus` | [`platform.toml`](platform.toml), `iot-platform/products/vaktus.json` |
+| MCU / thing name | `esp32`, `wifi_sta` MAC (12 uppercase hex digits) | [`platform.toml`](platform.toml) |
+| Key storage & OTA mode | `atecc608` (slot 0 P-256), `signed-only` (`keys/vaktus-{a,b}.pub.pem`) | [`Cargo.toml`](Cargo.toml), [`platform.toml`](platform.toml) |
+| Provisioning template | `esp32-ztp-vaktus-fleet-template` | [`platform.toml`](platform.toml), `iot-platform` |
+| Thing groups & soak | `esp32-ztp-vaktus-fleet`, `esp32-ztp-vaktus-canary` (**24 h** soak), `esp32-ztp-vaktus-excluded` | `iot-platform` (`products/vaktus.json`) |
+| Named shadows | `platform` (SDK-owned), `vaktus` (product config) | `iot-platform` device/shadow policy, [`src/cloud.rs`](src/cloud.rs) |
+| Release pipeline & S3 prefix | `firmware-release.yml` → `releases/vaktus/<X.Y.Z>/` (via OIDC role `esp32-ztp-vaktus-github-actions-role`) | [`.github/workflows/release.yml`](.github/workflows/release.yml), `iot-platform` |
+| Product `cloud/` state & SSM facts | `products/vaktus/cloud.tfstate` · `/iot-platform/products/vaktus/platform` | [`cloud/versions.tf`](cloud/versions.tf), [`cloud/main.tf`](cloud/main.tf) |
 
 ## Hardware
 
@@ -423,17 +499,20 @@ pinned `iot-device-sdk` OPA policies on every pull request touching `cloud/`.
 
 ## Cloud link and OTA updates
 
-The display is the `vaktus` product of the AWS IoT platform in
-[`iot-platform-infra`](https://github.com/ergousha/iot-platform-infra), next to
-the OPC UA gateway. The cloud link runs on its own thread; the dashboard never
-blocks on it, and cached prayer times keep working offline until the 32-day
-window runs out.
+The display is the `vaktus` product of the Ergousha AWS IoT platform in
+[`ergousha/iot-platform`](https://github.com/ergousha/iot-platform) (see
+[Platform ecosystem & repository relationships](#platform-ecosystem--repository-relationships)
+for the full cross-repo overview and contract). The cloud link runs on its own
+thread; the dashboard never blocks on it, and cached prayer times keep working
+offline until the 32-day window runs out.
 
 Everything the platform defines (enrolment, OTA, the `platform` shadow, the
 bench console, the publish limiter) comes from
-[`iot-device-sdk`](https://github.com/ergousha/iot-device-sdk); this firmware
-adds its `vaktus` shadow sync and prayer/location MQTT handlers (backed by
-[`cloud/`](#cloud-backend-cloud)). Images carry **no secrets**: the
+[`ergousha/iot-device-sdk`](https://github.com/ergousha/iot-device-sdk)
+(governed by
+[`PLATFORM.md`](https://github.com/ergousha/iot-device-sdk/blob/2347097f8c52ad5acf68d2b3768890b412411df1/PLATFORM.md));
+this firmware adds its `vaktus` shadow sync and prayer/location MQTT handlers
+(backed by [`cloud/`](#cloud-backend-cloud)). Images carry **no secrets**: the
 endpoint and provisioning template are compiled in from
 [`platform.toml`](platform.toml), and the claim credential and WiFi reach a
 unit only at the bench, over the serial console.
@@ -487,14 +566,17 @@ ever authenticates with.
 
 ### Commissioning a unit
 
-Once, at the bench, with the unit on USB and the owner's AWS session:
+Once, at the bench, with the unit on USB and the owner's AWS session (using
+`ergo` from [`iot-device-sdk`](https://github.com/ergousha/iot-device-sdk)):
 
 ```sh
-ergo commission --product vaktus --port /dev/cu.usbserial-110 \
+WIFI_PSK=<psk> aws-vault exec ergousha-admin -- \
+    cargo run --manifest-path ../iot-device-sdk/Cargo.toml -p ergo -- \
+    commission --product vaktus --port /dev/cu.usbserial-110 \
     --wifi-ssid <ssid> --wifi-psk-env WIFI_PSK
 ```
 
-`ergo` (from iot-device-sdk) reads the MAC and the chip's public key off the
+`ergo` reads the MAC and the chip's public key off the
 console, registers them, writes the claim and WiFi into NVS `platform`, opens
 a short enrolment window and waits until the unit is enrolled. The unit erases
 the claim as soon as it has its own certificate. Without a claim a unit waits
@@ -505,18 +587,24 @@ issued for, so a unit whose ATECC608B module is replaced enrols again
 
 ### OTA updates
 
-Releases go to `s3://<firmware bucket>/vaktus/firmware_vX.Y.Z.bin`; the
-platform turns each upload into an AWS IoT Job for the `esp32-ztp-vaktus-fleet`
-thing group only. The SDK runs the platform's Jobs state machine
-(`iot-jobs`): it installs only a version greater than the running one (unless
-the job says `downgrade`), checks the job's signed manifest (it is built
-`signed-only`: a job without one fails with `sig`),
-downloads the image over HTTPS into the inactive slot while hashing it,
-restarts into it, and the **new** image reports SUCCEEDED once it has reached
-AWS IoT and marked itself valid. An image that does not get there within 10
-minutes restarts, and the bootloader rolls it back; the previous image then
-reports FAILED, `rollback`. A job for another product, or for an operation the
-firmware does not know, is REJECTED without a download.
+Merging a `feat:` or `fix:` commit to `main` runs the SDK's reusable
+[`firmware-release.yml`](https://github.com/ergousha/iot-device-sdk/blob/main/.github/workflows/firmware-release.yml)
+workflow (pinned in [`.github/workflows/release.yml`](.github/workflows/release.yml)),
+which uploads `app.bin`, `factory.bin`, `manifest.json`, and `manifest.sig` to
+`s3://<firmware bucket>/releases/vaktus/<X.Y.Z>/` (served over CloudFront).
+The `iot-platform` OTA controller verifies the signature and rolls the release
+out via AWS IoT Jobs to `esp32-ztp-vaktus-canary` first, waits out the
+**24-hour** soak gate, and then promotes it to `esp32-ztp-vaktus-fleet` (no
+other product's fleet can ever receive it). The SDK runs the platform's Jobs
+state machine (`iot-jobs`): it installs only a version greater than the running
+one (unless the job says `downgrade`), checks the job's signed manifest against
+the compiled-in keys in `keys/` (it is built `signed-only`: a job without one
+fails with `sig`), downloads the image over HTTPS into the inactive slot while
+hashing it, restarts into it, and the **new** image reports SUCCEEDED once it
+has reached AWS IoT and marked itself valid. An image that does not get there
+within 10 minutes restarts, and the bootloader rolls it back; the previous
+image then reports FAILED, `rollback`. A job for another product, or for an
+operation the firmware does not know, is REJECTED without a download.
 
 ### Flash layout
 
