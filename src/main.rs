@@ -1,4 +1,6 @@
 mod about;
+mod backlight;
+mod backlight_screen;
 mod cache;
 mod cloud;
 mod framebuf;
@@ -32,7 +34,10 @@ use esp_idf_svc::{
     eventloop::EspSystemEventLoop,
     hal::{
         gpio::PinDriver,
-        ledc::{config::TimerConfig as LedcTimerConfig, LedcDriver, LedcTimerDriver},
+        ledc::{
+            config::TimerConfig as LedcTimerConfig, LedcDriver, LedcTimerDriver,
+            Resolution as LedcResolution,
+        },
         peripherals::Peripherals,
         spi::{config::Config as SpiConfig, Dma, SpiDeviceDriver, SpiDriver, SpiDriverConfig},
         units::FromValueType,
@@ -48,6 +53,7 @@ use mipidsi::{
     Builder,
 };
 
+use namaz_vakti_logic::backlight as backlight_logic;
 use namaz_vakti_logic::cloud::{DateMode, LocalDirty};
 use namaz_vakti_logic::language::{self, Language, Msg};
 use namaz_vakti_logic::planetary_hours;
@@ -60,10 +66,6 @@ use prayer::{DayTimes, PrayerPack};
 use time_utils::LocalTime;
 use touch::Xpt2046;
 use wifi_credentials::WifiCredentials;
-
-/// Default backlight brightness as a percentage of max PWM duty. Lower this
-/// if you want a dimmer default; the backlight is on GPIO27 via LEDC PWM.
-const BACKLIGHT_DUTY_PERCENT: u32 = 100;
 
 // `PLATFORM`: this product as platform.toml describes it (platform-build).
 include!(concat!(env!("OUT_DIR"), "/platform.rs"));
@@ -177,17 +179,19 @@ fn main() -> anyhow::Result<()> {
     let mut settings = settings::load(&settings_nvs);
     log::info!("Loaded settings: {settings:?}");
 
-    // --- Backlight (PWM via LEDC, GPIO27) ---
+    // --- Backlight (12-bit PWM with hardware fade via LEDC, GPIO27) ---
     let ledc_timer = LedcTimerDriver::new(
         peripherals.ledc.timer0,
-        &LedcTimerConfig::new().frequency(5.kHz().into()),
+        &LedcTimerConfig::new()
+            .frequency(5.kHz().into())
+            .resolution(LedcResolution::Bits12),
     )?;
-    let mut backlight = LedcDriver::new(
+    let ledc_driver = LedcDriver::new(
         peripherals.ledc.channel0,
         ledc_timer,
         peripherals.pins.gpio27,
     )?;
-    backlight.set_duty(backlight.get_max_duty() * BACKLIGHT_DUTY_PERCENT / 100)?;
+    let mut backlight = backlight::Backlight::new(ledc_driver)?;
 
     // --- Onboard RGB status LED (issue #17) ---
     // Common-anode tricolor LED on GPIO 22/16/17; the driver hides the
@@ -521,19 +525,37 @@ fn main() -> anyhow::Result<()> {
                         settings.language,
                         settings.date_mode,
                         &selected_location,
+                        settings.backlight,
                     );
-                    let mut changed_now = false;
+                    let mut screen_changed = false;
+                    let mut config_changed = false;
                     if let Some(lang) = applied.language {
                         log::info!("Applying remote shadow language: {lang:?}");
                         settings.language = lang;
                         settings::save_language(&settings_nvs, lang);
-                        changed_now = true;
+                        screen_changed = true;
+                        config_changed = true;
                     }
                     if let Some(mode) = applied.date_mode {
                         log::info!("Applying remote shadow date_mode: {mode:?}");
                         settings.date_mode = mode;
                         settings::save_date_mode(&settings_nvs, mode);
-                        changed_now = true;
+                        screen_changed = true;
+                        config_changed = true;
+                    }
+                    if let Some(bl) = applied.backlight {
+                        log::info!("Applying remote shadow backlight: {bl:?}");
+                        settings.backlight = bl;
+                        settings::save_backlight(&settings_nvs, bl);
+                        let target = backlight_logic::target_percent(
+                            &days_data,
+                            now_epoch(),
+                            &settings.backlight,
+                        );
+                        if let Err(e) = backlight.set_percent(target, backlight::FADE_SCHEDULE_MS) {
+                            log::warn!("Backlight update after shadow delta failed: {e:?}");
+                        }
+                        config_changed = true;
                     }
                     if let Some(new_loc) = applied.location {
                         let need_pack = new_loc.district_id != selected_location.district_id
@@ -555,10 +577,11 @@ fn main() -> anyhow::Result<()> {
                         } else {
                             location::save(&location_nvs, &new_loc);
                             selected_location = new_loc;
-                            changed_now = true;
+                            screen_changed = true;
+                            config_changed = true;
                         }
                     }
-                    if changed_now {
+                    if screen_changed {
                         frame_state = None;
                         status_screen = None;
                         last_drawn_minute = None;
@@ -569,7 +592,7 @@ fn main() -> anyhow::Result<()> {
                         let err = applied.errors.join(",");
                         log::warn!("Rejected invalid shadow delta fields: {err}");
                         cloud.report_state(Some(err));
-                    } else if changed_now {
+                    } else if config_changed {
                         cloud.report_state(None);
                     }
                 }
@@ -601,6 +624,14 @@ fn main() -> anyhow::Result<()> {
                     press_handled = true;
                     let (x, y) = calibration.to_screen(x_raw, y_raw);
                     if settings_screen::point_in_icon(x, y) {
+                        // Temporarily brighten when opening Settings in the
+                        // dark so menus and touch keyboards stay legible.
+                        let wake = backlight
+                            .current_percent()
+                            .max(backlight_logic::MAX_BRIGHTNESS_PERCENT);
+                        if let Err(e) = backlight.set_percent(wake, backlight::FADE_WAKE_MS) {
+                            log::warn!("Backlight wake fade failed: {e:?}");
+                        }
                         match run_settings_screen(
                             &mut display,
                             &mut touch,
@@ -610,6 +641,18 @@ fn main() -> anyhow::Result<()> {
                             &cloud,
                         )? {
                             SettingsExit::Back => {}
+                            SettingsExit::Brightness => {
+                                backlight_screen::run(
+                                    &mut display,
+                                    &mut touch,
+                                    &calibration,
+                                    &settings_nvs,
+                                    &mut settings.backlight,
+                                    settings.language,
+                                    &mut backlight,
+                                    &cloud,
+                                )?;
+                            }
                             SettingsExit::Wifi => {
                                 // Re-provision on demand: run setup, then connect
                                 // + persist on success. A cancel or failed connect
@@ -769,6 +812,16 @@ fn main() -> anyhow::Result<()> {
                             }
                         }
                         log_main_stack_hwm("after_settings");
+                        // Smoothly restore scheduled (or manual) backlight level
+                        // after leaving Settings or any sub-screen.
+                        let target = backlight_logic::target_percent(
+                            &days_data,
+                            now_epoch(),
+                            &settings.backlight,
+                        );
+                        if let Err(e) = backlight.set_percent(target, backlight::FADE_SLEEP_MS) {
+                            log::warn!("Backlight restore fade failed: {e:?}");
+                        }
                         // Leaving settings (or a sub-flow) forces a full repaint.
                         frame_state = None;
                         status_screen = None;
@@ -824,6 +877,12 @@ fn main() -> anyhow::Result<()> {
             last_tick = Instant::now();
 
             let epoch = now_epoch();
+            // Smooth sunrise/sunset backlight dimming runs across every
+            // dashboard view (and falls back safely when data is missing).
+            let bl_target = backlight_logic::target_percent(&days_data, epoch, &settings.backlight);
+            if let Err(e) = backlight.set_percent(bl_target, backlight::FADE_SCHEDULE_MS) {
+                log::warn!("Backlight update failed: {e:?}");
+            }
             let offset_secs = prayer::resolve_offset_seconds(&days_data, epoch);
             let local = LocalTime::from_epoch_with_offset(epoch, offset_secs);
             let today_iso = local.iso_date();
@@ -1262,6 +1321,7 @@ fn localize_weekday(tr_name: &str, lang: Language) -> &'static str {
 /// so they're returned for the main loop to run after the screen closes.
 enum SettingsExit {
     Back,
+    Brightness,
     Wifi,
     Recalibrate,
     About,
@@ -1300,6 +1360,9 @@ where
                     let (x, y) = calibration.to_screen(x_raw, y_raw);
                     match settings_screen::hit_test(x, y) {
                         Some(settings_screen::Hit::Back) => return Ok(SettingsExit::Back),
+                        Some(settings_screen::Hit::Brightness) => {
+                            return Ok(SettingsExit::Brightness)
+                        }
                         Some(settings_screen::Hit::Wifi) => return Ok(SettingsExit::Wifi),
                         Some(settings_screen::Hit::Recalibrate) => {
                             return Ok(SettingsExit::Recalibrate)

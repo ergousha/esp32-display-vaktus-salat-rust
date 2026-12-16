@@ -109,6 +109,9 @@ const BOX_GAP: i32 = 8;
 const BOX_X0: i32 = 8;
 const LANG_ROW_Y: i32 = 92;
 const DATE_ROW_Y: i32 = 172;
+// Brightness summary action sits in the unused right two columns of the Date
+// row (`x = box_x(2)..472`), keeping all four columns visually aligned.
+const BRIGHTNESS_BOX_W: u32 = BOX_W * 2 + BOX_GAP as u32;
 
 fn box_x(col: i32) -> i32 {
     BOX_X0 + col * (BOX_W as i32 + BOX_GAP)
@@ -144,6 +147,8 @@ pub enum Hit {
     About,
     /// Open the location selection flow.
     Location,
+    /// Open the display brightness / auto-dim screen.
+    Brightness,
 }
 
 /// Maps a calibrated tap to the settings control under it, if any.
@@ -161,6 +166,9 @@ pub fn hit_test(x: i32, y: i32) -> Option<Hit> {
             return Some(Hit::DateMode(*mode));
         }
     }
+    if in_rect(x, y, box_x(2), DATE_ROW_Y, BRIGHTNESS_BOX_W, BOX_H) {
+        return Some(Hit::Brightness);
+    }
     if in_sys_box(x, y, sys_box_x(0)) {
         return Some(Hit::Wifi);
     }
@@ -177,7 +185,11 @@ pub fn hit_test(x: i32, y: i32) -> Option<Hit> {
 }
 
 fn in_box(x: i32, y: i32, x0: i32, y0: i32) -> bool {
-    x >= x0 && x < x0 + BOX_W as i32 && y >= y0 && y < y0 + BOX_H as i32
+    in_rect(x, y, x0, y0, BOX_W, BOX_H)
+}
+
+fn in_rect(x: i32, y: i32, x0: i32, y0: i32, w: u32, h: u32) -> bool {
+    x >= x0 && x < x0 + w as i32 && y >= y0 && y < y0 + h as i32
 }
 
 fn in_sys_box(x: i32, y: i32, x0: i32) -> bool {
@@ -253,6 +265,35 @@ where
             )?;
         }
 
+        // Brightness summary action (right two columns of the Date row).
+        let bl_x = box_x(2);
+        text::draw_line(
+            fb,
+            language::text(lang, Msg::BrightnessMenu),
+            Point::new(bl_x, DATE_ROW_Y - 12),
+            heading_align,
+            crate::col_dim(),
+            lang,
+            text::Size::Small,
+        )?;
+        let bl = settings.backlight;
+        let bl_summary = if bl.auto_dim {
+            format!(
+                "{} {}/{}/{}%",
+                language::text(lang, Msg::BrightnessAuto),
+                bl.day,
+                bl.evening,
+                bl.night
+            )
+        } else {
+            format!(
+                "{} {}%",
+                language::text(lang, Msg::BrightnessManual),
+                bl.manual
+            )
+        };
+        draw_action_rect(fb, bl_x, DATE_ROW_Y, BRIGHTNESS_BOX_W, &bl_summary, lang)?;
+
         // System actions: WiFi setup + touch recalibration. Rendered as accent
         // buttons (never "selected") since they trigger a flow rather than toggle a
         // stored value.
@@ -291,7 +332,21 @@ fn draw_action<D>(display: &mut D, x: i32, label: &str, lang: Language) -> anyho
 where
     D: DrawTarget<Color = Rgb565>,
 {
-    if !framebuf::band_overlaps_y(display.bounding_box(), SYS_ROW_Y, BOX_H) {
+    draw_action_rect(display, x, SYS_ROW_Y, SYS_BOX_W, label, lang)
+}
+
+fn draw_action_rect<D>(
+    display: &mut D,
+    x: i32,
+    y: i32,
+    w: u32,
+    label: &str,
+    lang: Language,
+) -> anyhow::Result<()>
+where
+    D: DrawTarget<Color = Rgb565>,
+{
+    if !framebuf::band_overlaps_y(display.bounding_box(), y, BOX_H) {
         return Ok(());
     }
     let border = PrimitiveStyleBuilder::new()
@@ -299,14 +354,14 @@ where
         .stroke_width(1)
         .fill_color(crate::col_card_bg())
         .build();
-    Rectangle::new(Point::new(x, SYS_ROW_Y), Size::new(SYS_BOX_W, BOX_H))
+    Rectangle::new(Point::new(x, y), Size::new(w, BOX_H))
         .into_styled(border)
         .draw(display)
         .map_err(|_| anyhow::anyhow!("draw error"))?;
     text::draw_line(
         display,
         label,
-        Point::new(x + SYS_BOX_W as i32 / 2, SYS_ROW_Y + 25),
+        Point::new(x + w as i32 / 2, y + 25),
         HAlign::Center,
         crate::col_accent(),
         lang,

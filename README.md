@@ -71,7 +71,7 @@ you ever target a different board revision.
 | Display SCLK             | 14   | shared SPI2 bus |
 | Display CS               | 15   | |
 | Display DC (data/cmd)    | 2    | |
-| Display Backlight        | 27   | driven via LEDC PWM (`BACKLIGHT_DUTY_PERCENT` in `main.rs`), not a plain GPIO switch |
+| Display Backlight        | 27   | driven via 12-bit LEDC PWM with hardware fade ([`src/backlight.rs`](src/backlight.rs)), not a plain GPIO switch |
 | Display Reset            | —    | not wired; tied high, unused in software (`mipidsi`'s `NoResetPin`) |
 | Touch (XPT2046) MISO     | 12   | shared SPI2 bus |
 | Touch (XPT2046) MOSI/CLK | 13/14| same lines as the display |
@@ -227,8 +227,10 @@ src/
 │                         planet bitmaps (6× hero, 2× footer) and 5-card strip
 ├── framebuf.rs           Reusable 480×20 RGB565 strip framebuffer (`BufferedDisplay`)
 ├── text.rs               ISO 8859-9 (Latin-5) localized text rendering helpers
-├── settings.rs           NVS load/save for language, date mode, and shadow dirty flags
-├── settings_screen.rs    Settings screen: language/date options + 4 System actions
+├── settings.rs           NVS load/save for language, date mode, backlight, and dirty flags
+├── settings_screen.rs    Settings screen: language/date/brightness + 4 System actions
+├── backlight.rs          12-bit LEDC PWM driver with non-blocking hardware fades
+├── backlight_screen.rs   Display Brightness screen: Auto/Manual toggle + live steppers
 ├── keyboard.rs           Shared on-screen keyboard + text-entry screen (WiFi + Location)
 ├── about.rs              About page: hardware model, firmware version, MAC, cloud status
 ├── cloud.rs              AWS IoT link on iot-device-sdk (prayers, location search,
@@ -246,6 +248,7 @@ src/
 └── segdisplay.rs         Seven-segment-style big digit renderer for the countdown
 
 logic/                    Host-testable pure Rust crate (no ESP-IDF dependency)
+├── backlight.rs          Sunrise/sunset + 2h dimming schedule, config, and gamma curve
 ├── prayer_times.rs       `DayTimes`, `PrayerPack` v2, and timezone offset resolution
 ├── planetary_hours.rs    Chaldean Planetary Hours engine (DST-safe UTC epoch math)
 ├── language.rs           TR / EN / NL translations, planet names, and nature labels
@@ -292,6 +295,22 @@ logic/                    Host-testable pure Rust crate (no ESP-IDF dependency)
   failed/slow NTP sync isn't fatal — ESP-IDF SNTP finishes in the background.
   If the cloud is unreachable, the dashboard keeps running from the NVS prayer
   cache and retries refresh requests every 5 minutes.
+- **Automatic backlight dimming**: [`logic/src/backlight.rs`](logic/src/backlight.rs)
+  drives GPIO27 via 12-bit LEDC PWM ([`src/backlight.rs`](src/backlight.rs))
+  with smooth, non-blocking ESP-IDF hardware fades (`2 s` on phase
+  transitions) based on each day's `Gunes` (sunrise) and `Aksam` (sunset) times
+  in UTC epoch seconds (handling midnight rollovers and DST cleanly). All
+  levels are calibrated in **perceived brightness** (`10..=100%`) mapped through
+  a $\gamma = 2.2$ power curve: defaults are **100%** during daylight
+  (`[sunrise, sunset)`), **75%** (~53% linear PWM) for 2 hours after sunset
+  (`[sunset, sunset + 2h)`), and **50%** (~22% linear PWM) at night
+  (`[sunset + 2h, next sunrise)`), returning to **100%** at sunrise. Opening
+  **Settings** (or any sub-flow) at night smoothly brightens the panel to 100%
+  (`300 ms`) and dims back (`1200 ms`) on exit; **Settings → Brightness**
+  ([`src/backlight_screen.rs`](src/backlight_screen.rs)) lets you switch
+  between `Auto` and `Manual` or tune each level with live preview, and the
+  same `config.backlight` object (`auto_dim`, `day`, `evening`, `night`,
+  `manual`) can be overridden remotely via the `vaktus` Device Shadow.
 - **Touch calibration**: see [Touch calibration](#touch-calibration) for the
   first-boot wizard, raw→screen affine mapping, and re-calibration.
 - **NVS caching of prayer data**: the compact `PrayerPack` v2 JSON (~2.6 KB for
@@ -377,11 +396,12 @@ cloud/
   [`testdata/location_search_cases.json`](testdata/location_search_cases.json)),
   and publishes at most 7 results (`~400 B`) to `cmd/<thing>/location` — avoiding
   the raw 18+ KB payloads that would exceed the ESP32's 16 KiB MQTT limit.
-- **Bidirectional `vaktus` Device Shadow config**: language, date mode, and
-  selected location are synchronized through the `vaktus` named shadow
-  (`reported` / `desired`), allowing remote configuration from the platform
-  portal with atomic remote location switches (a new district is committed only
-  after its `PrayerPack` arrives).
+- **Bidirectional `vaktus` Device Shadow config**: language, date mode,
+  backlight dimming (`config.backlight`: `auto_dim`, `day`, `evening`, `night`,
+  `manual`), and selected location are synchronized through the `vaktus` named
+  shadow (`reported` / `desired`), allowing remote configuration from the
+  platform portal with atomic remote location switches (a new district is
+  committed only after its `PrayerPack` arrives).
 
 ### Deploying and testing `cloud/`
 
@@ -656,19 +676,3 @@ usbipd attach --wsl --busid <BUSID>       # run again any time the board is unpl
 ```
 
 It should then show up in WSL as `/dev/ttyUSB0`.
-
-## Possible future work
-
-- A settings screen to pick a different city without recompiling (the
-  touch-driven WiFi-setup keyboard and the recalibration menu entry now exist —
-  see [Configuration](#configuration-wifi-credentials) and
-  [Touch calibration](#touch-calibration)).
-- Multiple saved WiFi networks / automatic network switching (today it's a
-  single stored credential — "forget and re-enter" via **Settings → WiFi**).
-- Actual backlight dimming control (a schedule, an ambient light sensor, or
-  just a manually-set day/night level) — the PWM plumbing is already there,
-  it's just fixed at `BACKLIGHT_DUTY_PERCENT`.
-- Qibla direction (`KibleSaati` is already in the API response, unused).
-- Cache eviction/rotation — the NVS blob is simply overwritten on every
-  successful fetch, which is fine at this data size (a few KB) but worth
-  knowing if you extend what's cached.
