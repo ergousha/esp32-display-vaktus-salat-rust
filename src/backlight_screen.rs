@@ -3,9 +3,11 @@
 //! Lets the user switch between automatic sunrise/sunset dimming (`Auto`) and
 //! a fixed brightness level (`Manual`), and adjust the perceived brightness
 //! percentages (`10..=100%`, 5% steps) with live hardware backlight preview.
-//! Changes are persisted immediately to NVS and marked `local_dirty`; a single
-//! cloud shadow sync is triggered on exit if anything changed so rapid `-`/`+`
-//! taps never exhaust the MQTT publish budget.
+//! Changes are persisted immediately to NVS on each tap for crash safety; if
+//! the final configuration differs from the initial state on exit, `local_dirty`
+//! is marked and a single cloud shadow sync is triggered so rapid `-`/`+` taps
+//! never exhaust the MQTT publish budget or leave a stale dirty bit when a
+//! change is reverted before leaving.
 
 use std::thread::sleep;
 use std::time::Duration;
@@ -130,6 +132,9 @@ where
 
     let mut press_handled = false;
     loop {
+        if let Err(e) = backlight.poll() {
+            log::warn!("Backlight poll failed in Brightness: {e:?}");
+        }
         match touch.sample_position() {
             Ok(Some((xr, yr))) => {
                 if !press_handled {
@@ -139,6 +144,13 @@ where
                         match hit {
                             Hit::Back => {
                                 if *config != initial {
+                                    settings::mark_dirty(
+                                        settings_nvs,
+                                        LocalDirty {
+                                            backlight: true,
+                                            ..Default::default()
+                                        },
+                                    );
                                     cloud.notify_local_config_changed();
                                 }
                                 return Ok(());
@@ -190,13 +202,6 @@ where
 
 fn persist_local(settings_nvs: &EspNvs<NvsDefault>, config: BacklightConfig) {
     settings::save_backlight(settings_nvs, config);
-    settings::mark_dirty(
-        settings_nvs,
-        LocalDirty {
-            backlight: true,
-            ..Default::default()
-        },
-    );
 }
 
 fn apply_preview(backlight: &mut Backlight<'_>, percent: u8) {

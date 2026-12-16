@@ -137,6 +137,13 @@ Mevcut üst seviye `location`, `location_id` ve `language` alanları shadow birl
           "city_name": "HOLLANDA",
           "district_id": "13877",
           "district_name": "HAARLEM"
+        },
+        "backlight": {
+          "auto_dim": true,
+          "day": 100,
+          "evening": 75,
+          "night": 50,
+          "manual": 100
         }
       },
       "prayer_cache": {
@@ -165,6 +172,11 @@ Mevcut üst seviye `location`, `location_id` ve `language` alanları shadow birl
 | `config.location.city_name` | string | Boş olmayan görünen ad |
 | `config.location.district_id` | string | Sayısal ID (`^[0-9]{1,8}$`), `/vakitler` anahtarı |
 | `config.location.district_name` | string | Boş olmayan başlık adı |
+| `config.backlight.auto_dim` | boolean | `true` (gün doğumu/batımı + 2s otomatik karartma) veya `false` (sabit `manual`) |
+| `config.backlight.day` | integer | `10..=100` algısal parlaklık yüzdesi (gündüz varsayılan: `100`) |
+| `config.backlight.evening` | integer | `10..=100` algısal parlaklık yüzdesi (gün batımı + 2s varsayılan: `75`) |
+| `config.backlight.night` | integer | `10..=100` algısal parlaklık yüzdesi (gece varsayılan: `50`) |
+| `config.backlight.manual` | integer | `10..=100` algısal parlaklık yüzdesi (`auto_dim: false` iken kullanılır, varsayılan: `100`) |
 
 Örnek `desired` güncellemesi (Platform UI "Set desired state" editöründen):
 
@@ -180,6 +192,12 @@ Mevcut üst seviye `location`, `location_id` ve `language` alanları shadow birl
       "city_name": "İSTANBUL",
       "district_id": "9541",
       "district_name": "İSTANBUL"
+    },
+    "backlight": {
+      "auto_dim": true,
+      "day": 100,
+      "evening": 75,
+      "night": 45
     }
   }
 }

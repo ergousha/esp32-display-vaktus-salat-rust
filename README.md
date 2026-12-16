@@ -297,16 +297,17 @@ logic/                    Host-testable pure Rust crate (no ESP-IDF dependency)
   cache and retries refresh requests every 5 minutes.
 - **Automatic backlight dimming**: [`logic/src/backlight.rs`](logic/src/backlight.rs)
   drives GPIO27 via 12-bit LEDC PWM ([`src/backlight.rs`](src/backlight.rs))
-  with smooth, non-blocking ESP-IDF hardware fades (`2 s` on phase
+  with smooth, non-blocking ESP-IDF hardware fades (`1.5 s` on phase
   transitions) based on each day's `Gunes` (sunrise) and `Aksam` (sunset) times
   in UTC epoch seconds (handling midnight rollovers and DST cleanly). All
   levels are calibrated in **perceived brightness** (`10..=100%`) mapped through
-  a $\gamma = 2.2$ power curve: defaults are **100%** during daylight
-  (`[sunrise, sunset)`), **75%** (~53% linear PWM) for 2 hours after sunset
-  (`[sunset, sunset + 2h)`), and **50%** (~22% linear PWM) at night
-  (`[sunset + 2h, next sunrise)`), returning to **100%** at sunrise. Opening
-  **Settings** (or any sub-flow) at night smoothly brightens the panel to 100%
-  (`300 ms`) and dims back (`1200 ms`) on exit; **Settings → Brightness**
+  a $\gamma = 2.2$ power curve above a 2% linear PWM floor: defaults are
+  **100%** during daylight (`[sunrise, sunset)`), **75%** (~50% linear PWM) for
+  2 hours after sunset (`[sunset, sunset + 2h)`), and **50%** (~19% linear PWM)
+  at night (`[sunset + 2h, next sunrise)`), returning to **100%** at sunrise.
+  Opening **Settings** (or any sub-flow) during Evening/Night auto-dim smoothly
+  brightens the panel to the daytime level (`300 ms`) and dims back (`800 ms`)
+  on exit; **Settings → Brightness**
   ([`src/backlight_screen.rs`](src/backlight_screen.rs)) lets you switch
   between `Auto` and `Manual` or tune each level with live preview, and the
   same `config.backlight` object (`auto_dim`, `day`, `evening`, `night`,
