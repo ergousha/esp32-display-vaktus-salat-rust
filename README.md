@@ -1,17 +1,36 @@
 # Vaktu's-Salât — ESP32 Rust Prayer Times Dashboard
 
 A `no_std`-free (std, ESP-IDF-based) Rust firmware for a 4.0" ESP32 TFT board
-that connects to WiFi, syncs the clock over NTP, downloads the month's prayer
-times from the [ezanvakti.emushaf.net](https://ezanvakti.emushaf.net/) API for
-an on-device, searchable country/city/district selection (Haarlem,
-Netherlands by default), and shows a full-screen dashboard: the 5 daily
-vakits, the currently upcoming one highlighted, and a live countdown until it.
-Tap the touchscreen anywhere to toggle the header's date between Miladi
-(Gregorian) and Hijri.
+that connects to WiFi, syncs the clock over NTP, receives a compact 32-day
+prayer-time pack over AWS IoT Core (sourced from
+[ezanvakti.emushaf.net](https://ezanvakti.emushaf.net/) by the [`cloud/`](#cloud-backend-cloud)
+backend) for an on-device, searchable country/city/district selection (Haarlem,
+Netherlands by default), and alternates every **10 seconds** — or immediately
+on screen tap — between two full-screen views:
+
+1. **Prayer Times dashboard**: the 5 daily vakits, the currently active and
+   upcoming ones highlighted with fıkh zone colors (Fazilet / Cevaz / Kerahet,
+   mirrored on the onboard RGB LED), and a live seven-segment countdown.
 
 ![Dashboard preview](docs/dashboard-preview.png)
 
-Tapping the gear icon opens the settings screen — language, header date mode,
+2. **Planetary Hours (*Yıldız Saatleri*) view**: computes the 12 unequal
+   daytime hours (sunrise → sunset) and 12 unequal nighttime hours (sunset →
+   next sunrise) in the traditional Chaldean order (`Saturn → Jupiter → Mars →
+   Sun → Venus → Mercury → Moon`) using each day's sunrise (`Gunes`) and sunset
+   (`Aksam`) times. Instead of a ticking countdown, the screen focuses on a
+   large `96×96` pixel-art planet emblem tinted by planetary nature
+   (`Benefic / Sa'd`, `Mixed / Memzuç`, `Malefic / Nahs`), alongside the active
+   period and hour number, day ruler, time range, approximate remaining minutes,
+   calm progress bar, sunrise/sunset bounds, and a 5-card sliding timeline of
+   surrounding hours.
+
+![Planetary Hours preview](docs/planetary-hours-preview.png)
+
+Tapping anywhere outside the top-right gear icon toggles immediately between
+the Prayer Times and Planetary Hours screens and resets the 10-second rotation
+timer. Tapping the gear icon from either view opens the settings screen —
+language (Türkçe / English / Nederlands), header date mode (Miladi / Hijri),
 and the WiFi / touch-calibration / About / Location system actions:
 
 ![Settings screen preview](docs/settings-preview.png)
@@ -36,10 +55,9 @@ E32N40T). Product page / vendor wiki with schematics and datasheets:
   320×480 px physically (portrait), RGB565 color, BGR subpixel order.
   This firmware rotates it 90° in software to a 480×320 landscape canvas.
 - **Touch controller**: XPT2046 (resistive), shares the same SPI2 bus as the
-  display with its own CS line. Reads both pressure (for tap detection — e.g.
-  toggling the header's date mode) and raw X/Y coordinates (fed through a
-  per-unit affine calibration for touch-driven UI) — see
-  [`src/touch.rs`](src/touch.rs) and
+  display with its own CS line. Reads both pressure (for tap detection) and raw
+  X/Y coordinates (fed through a per-unit affine calibration for touch-driven
+  UI) — see [`src/touch.rs`](src/touch.rs) and
   [`src/touch_calibration.rs`](src/touch_calibration.rs).
 
 None of this pinout is silkscreened or in the vendor wiki's text; it was
@@ -138,9 +156,13 @@ device-facing wizard/NVS/gesture code is in
 
 ## External services
 
-### Prayer times: ezanvakti.emushaf.net
+### Prayer times: ezanvakti.emushaf.net (via `cloud/`)
 
-Turkish Diyanet prayer times API, HTTPS, no API key needed. Endpoints:
+Turkish Diyanet prayer times API, HTTPS, no API key needed. The ESP32 **never
+calls `ezanvakti.emushaf.net` directly**; all upstream requests are proxied,
+cached, and compacted by the AWS backend in [`cloud/`](#cloud-backend-cloud)
+over the device's existing AWS IoT Core mTLS/MQTT session. Upstream endpoints
+consumed by the Lambda:
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -151,31 +173,34 @@ Turkish Diyanet prayer times API, HTTPS, no API key needed. Endpoints:
 
 The district id (`ilceId`) is resolved on-device through the Settings →
 Location page (see [`src/location_setup.rs`](src/location_setup.rs)): a typed
-search at each level narrows the country list, then the city list, then the
-district list, rather than rendering the full (often thousand-plus-row) API
-response on a resistive-touch panel. Some countries — the Netherlands among
-them — expose the whole country as a single pseudo-city (`UlkeID=4` →
-`SehirID=721`, named "HOLLANDA") with the real towns one level deeper as
-districts, so **Haarlem** is picked at the *district* step
+search at each level sends a query to the cloud backend, which lazily caches
+each level in S3 and returns at most 7 matching rows (`~400 B`) so large
+location lists never exceed the device's MQTT/RAM limits. Some countries — the
+Netherlands among them — expose the whole country as a single pseudo-city
+(`UlkeID=4` → `SehirID=721`, named "HOLLANDA") with the real towns one level
+deeper as districts, so **Haarlem** is picked at the *district* step
 (`IlceID=13877`), not the city step. The confirmed selection (ids + display
-names) is persisted to NVS via [`src/location.rs`](src/location.rs) and
-defaults to that same Haarlem district on a fresh device.
+names) is persisted to NVS via [`src/location.rs`](src/location.rs) (and synced
+via the `vaktus` Device Shadow), defaulting to Haarlem on a fresh device.
 
-The firmware caches the fetched month to NVS flash (see "NVS caching of
-prayer data" under [Software architecture](#software-architecture) below), so
-`/vakitler/{ilceId}` is only actually fetched over HTTPS right after a location
-change, on the very first boot, or whenever today's date falls outside the
-cached ~32-day range (checked every second, throttled to one attempt per 5
-minutes) — in practice about once a month. Of each day's JSON object, only
-these fields are used:
+The firmware caches the compact 32-day `PrayerPack` v2 blob (~2.6 KB) in NVS
+flash (see "NVS caching of prayer data" under
+[Software architecture](#software-architecture) below) and requests a refresh
+from the cloud whenever fewer than 7 days remain (throttled to once every 5
+minutes) or after a location change. Each compact day row carries:
 
-- `MiladiTarihKisa` — Gregorian date, `"DD.MM.YYYY"`, used to find "today"'s
-  row and shown in the header by default
-- `HicriTarihKisa` — Hijri date, `"D.M.YYYY"`, shown in the header instead
-  when you tap the touchscreen
-- `Imsak`, `Ogle`, `Ikindi`, `Aksam`, `Yatsi` — the 5 vakits, `"HH:MM"`
-  (`Gunes`/sunrise is returned too but intentionally not shown — it isn't
-  one of the 5 daily prayers)
+- `MiladiTarihKisa` — Gregorian date (`"DD.MM.YYYY"`), used to match today's
+  row and shown in the header in Miladi mode
+- `HicriTarihKisa` — Hijri date (`"D.M.YYYY"`), shown in the header when Date
+  mode is set to Hijri in Settings
+- `Imsak`, `Ogle`, `Ikindi`, `Aksam`, `Yatsi` — the 5 daily vakits (`"HH:MM"`)
+- `Gunes` — sunrise (`"HH:MM"`), excluded from the 5 prayer cards and paired
+  with `Aksam` (sunset) to compute the 12 daytime and 12 nighttime Planetary
+  Hours
+- `tz_offset_min` — signed UTC offset in minutes parsed by the cloud Lambda
+  from `MiladiTarihUzunIso8601` (e.g. `+60` CET, `+120` CEST, `+180` TRT), so
+  any location worldwide resolves accurate local wall-clock time and handles
+  DST transitions cleanly
 
 ### Time sync: NTP
 
@@ -184,112 +209,210 @@ these fields are used:
 continuing (it proceeds either way — see [Software architecture](#software-architecture) for
 why a failed/slow sync isn't fatal).
 
-**Local time is NOT computed via libc `tzset`/`localtime_r`** — it wasn't
-certain those are exposed through every version of the ESP-IDF Rust bindings,
-so [`src/time_utils.rs`](src/time_utils.rs) implements Europe/Amsterdam's
-CET/CEST offset from scratch (pure calendar math, no dependencies), following
-the actual EU DST rule: CEST (UTC+2) from the last Sunday of March 01:00 UTC
-to the last Sunday of October 01:00 UTC, CET (UTC+1) otherwise. If you deploy
-this outside the EU, that's the function to replace.
+**Local time is NOT computed via libc `tzset`/`localtime_r`** —
+[`logic/src/prayer_times.rs`](logic/src/prayer_times.rs) resolves the per-day
+UTC offset from each cached row's `tz_offset_min` (handling midnight crossings
+and DST transition days across any timezone worldwide). Before the first cloud
+prayer pack arrives, [`logic/src/time_utils.rs`](logic/src/time_utils.rs) falls
+back to pure-Rust Europe/Amsterdam CET/CEST calendar math (last Sunday of
+March/October at 01:00 UTC).
 
 ## Software architecture
 
 ```
 src/
-├── main.rs        WiFi/SNTP/display/touch/backlight bring-up, main loop, all drawing code
-├── settings_screen.rs  Settings screen: language/date options + the 4 System actions
-├── keyboard.rs     Shared on-screen keyboard + text-entry screen (WiFi + Location)
-├── about.rs        About page: hardware model, firmware version, station MAC, cloud status
-├── cloud.rs        AWS IoT link on iot-device-sdk, on its own thread, plus the
-│                   `vaktus` shadow report (see "Cloud link and OTA updates")
-├── location.rs     NVS load/save for the selected location + the Ezan Vakti list fetches
-├── location_setup.rs  Touch-driven location picker: country/city/district typed search
-├── prayer.rs       HTTPS fetch + JSON model for the ezanvakti API (parameterized by district id)
-├── cache.rs        NVS load/save for the fetched prayer-time month
-├── touch.rs        XPT2046 touch driver (pressure + raw X/Y coordinates)
+├── main.rs               WiFi/SNTP/display/touch/backlight bring-up, main loop,
+│                         10s / tap screen rotation, Prayer Times dashboard drawing
+├── planetary_screen.rs   Planetary Hours (Yıldız Saatleri) screen: 16×16 1-bit
+│                         planet bitmaps (6× hero, 2× footer) and 5-card strip
+├── framebuf.rs           Reusable 480×20 RGB565 strip framebuffer (`BufferedDisplay`)
+├── text.rs               ISO 8859-9 (Latin-5) localized text rendering helpers
+├── settings.rs           NVS load/save for language, date mode, and shadow dirty flags
+├── settings_screen.rs    Settings screen: language/date options + 4 System actions
+├── keyboard.rs           Shared on-screen keyboard + text-entry screen (WiFi + Location)
+├── about.rs              About page: hardware model, firmware version, MAC, cloud status
+├── cloud.rs              AWS IoT link on iot-device-sdk (prayers, location search,
+│                         and bidirectional `vaktus` named shadow sync)
+├── location.rs           NVS load/save for the selected location
+├── location_setup.rs     Touch-driven location picker via cloud lazy-cached search
+├── prayer.rs             Re-exports `DayTimes` / `PrayerPack` v2 and offset resolver
+├── cache.rs              NVS load/save for the compact 32-day `PrayerPack` blob
+├── rgb_led.rs            Common-anode onboard RGB status LED mirroring the fıkh zone
+├── touch.rs              XPT2046 touch driver (pressure + raw X/Y coordinates)
 ├── touch_calibration.rs  NVS persistence + 5-point calibration wizard + gesture
 ├── wifi_credentials.rs   NVS load/save for the on-device WiFi credentials
-├── wifi_setup.rs   Touch-driven WiFi provisioning: scan picker + the shared on-screen keyboard
-├── time_utils.rs   Calendar math + Europe/Amsterdam DST offset (no libc)
-└── segdisplay.rs    Seven-segment-style big digit renderer (embedded-graphics
-                      primitives), used for the countdown clock
+├── wifi_setup.rs         Touch-driven WiFi provisioning: scan picker + keyboard
+├── time_utils.rs         Re-exports pure calendar/timezone helpers from `logic`
+└── segdisplay.rs         Seven-segment-style big digit renderer for the countdown
+
+logic/                    Host-testable pure Rust crate (no ESP-IDF dependency)
+├── prayer_times.rs       `DayTimes`, `PrayerPack` v2, and timezone offset resolution
+├── planetary_hours.rs    Chaldean Planetary Hours engine (DST-safe UTC epoch math)
+├── language.rs           TR / EN / NL translations, planet names, and nature labels
+├── cloud.rs              MQTT topic helpers and `vaktus` shadow delta/report models
+├── location.rs           Location selection model and ID validation
+├── time_utils.rs         Howard Hinnant civil calendar + ISO/HH:MM parsing
+├── touch_calibration.rs  Least-squares 5-point affine calibration solver
+├── wifi_credentials.rs   SSID/WPA2 credential validation
+└── zone.rs               Fıkh progress-zone thresholds (Fazilet / Cevaz / Kerahet)
 ```
 
-The pure affine solve/apply math (`Calibration`, least-squares `solve_affine`,
-`vendor_default`) lives in the host-testable `logic` crate
-([`logic/src/touch_calibration.rs`](logic/src/touch_calibration.rs)); the
-`src/` module above is the hardware-facing half (NVS + on-screen wizard).
-
-- **Rendering**: the panel is only repainted where something actually
-  changed, not full-screen every tick — an earlier full `clear()` +
-  redraw every second took 100-200ms and was visibly flickering.
-  - `draw_static_frame` (whole-panel clear): only on the very first frame and
-    on day rollover — draws the header separator and all 5 vakit cards.
-  - `update_card_highlight`: redraws just the 1-2 cards whose highlight
-    state changed (fires a handful of times a day, whenever the upcoming
-    vakit changes).
-  - `draw_dynamic`: the header line (date/weekday/clock), the "next vakit"
-    label, the big countdown and the progress bar. Runs once a **minute**
-    (the dashboard only shows minute resolution) and clears only its own
-    small bounding box before redrawing, instead of the whole screen.
-- **Fonts & localization**: the UI renders in one of three languages — Türkçe,
-  English or Nederlands — chosen from the settings screen and persisted to NVS
-  (namespace `settings`, keys `lang`/`datemode` as single bytes; see
-  [`src/settings.rs`](src/settings.rs)). The `Language` enum and every
-  translation table live in the host-testable
-  [`namaz-vakti-logic`](logic/src/language.rs) crate.
-  - All three are Latin scripts, drawn with embedded-graphics'
-    `mono_font::iso_8859_9` (Latin-5) fonts, not the default `ascii` set —
-    `ascii` only covers 0x20-0x7E and can't render Turkish letters (İ, ı, Ş, ş,
-    Ğ, ğ, Ö, ö, Ü, ü, Ç, ç) at all. See [`src/text.rs`](src/text.rs).
-  - An Arabic UI option existed up to v0.7.0. It was removed to free flash for
-    the two OTA slots a 4 MB part has room for. A device that still has it
-    saved (byte `2`) falls back to Türkçe.
-- **Resilience**: if WiFi fails to connect at boot, the device retries the
-  saved credentials a bounded number of times (showing a "reconnecting"
-  status when there's cached data to fall back on) and then drops into the
-  on-device WiFi setup flow — no more reboot-loop on stale credentials. If
-  the prayer-time fetch fails, it retries
-  a few times with a status screen, then keeps retrying in the background
-  (throttled to once per 5 minutes) once the main dashboard is showing.
-  A failed/slow NTP sync isn't treated as fatal — in practice the ESP-IDF
-  SNTP callback finishes shortly after and updates the clock before it's
-  actually needed (the HTTPS TLS handshake's certificate-date check already
-  requires a correct clock, so by the time prayer data is fetched the time
-  is verified good).
-- **Touch input**: the display and touch controller share one SPI2 bus
-  (`SpiDriver` wrapped in an `Rc`, since `esp-idf-hal`'s `SpiDeviceDriver`
-  only needs to *borrow* the bus — each device gets its own hardware CS
-  pin and clock speed: 80MHz write-only for the display, 2MHz full-duplex
-  for the touch ADC). On the dashboard, touch is used solely to hit-test a
-  gear icon in the top-right of the header (a ~32×32 tap square): tapping it
-  opens the settings screen, where the language and header date mode
-  (Miladi/Hijri) are selected and immediately persisted. Tapping anywhere
-  else on the dashboard does nothing. A raw touch is mapped to a screen pixel
-  with the calibrated affine transform (`Calibration::to_screen`) before
+- **Rendering**: full-screen transitions and partial regions render through a
+  single reusable `480×20` RGB565 strip framebuffer
+  ([`src/framebuf.rs`](src/framebuf.rs), ~19 KB RAM) flushed over 80 MHz SPI
+  DMA, eliminating clear-then-redraw flicker on the no-PSRAM ESP32.
+  - On the **Prayer Times** view, the header and next-vakit label repaint at
+    minute cadence, the 5 vakit cards repaint only on state/zone transitions,
+    and the seven-segment countdown + progress bar update every second.
+  - On the **Planetary Hours** view, there is no ticking second countdown — the
+    screen renders on entry and refreshes calmly once per minute. All 7
+    classical planet symbols are stored as `16×16` 1-bit bitmaps (`224 B` total
+    in flash) drawn with horizontal run-length rectangles inside each strip.
+- **Screen rotation & touch input**: the display and touch controller share one
+  SPI2 bus (`SpiDriver` wrapped in an `Rc`, 80 MHz write-only for the display
+  and 2 MHz full-duplex for XPT2046). Every **10 seconds**, the dashboard
+  rotates automatically between **Prayer Times** and **Planetary Hours** (when
+  sunrise data is present). Tapping the top-right gear icon (`~30×30` tap
+  square) from either view opens **Settings**; tapping anywhere else on the
+  dashboard switches immediately between the two views and resets the 10-second
+  timer. The onboard RGB status LED continues reflecting the current prayer's
+  fıkh zone regardless of which view is on screen. Raw touches are mapped
+  through the calibrated affine transform (`Calibration::to_screen`) before
   hit-testing.
+- **Fonts & localization**: the UI renders in one of three languages — Türkçe,
+  English or Nederlands — chosen from Settings (or remotely via the `vaktus`
+  Device Shadow) and persisted to NVS ([`src/settings.rs`](src/settings.rs)).
+  All three use `embedded-graphics`' `mono_font::iso_8859_9` (Latin-5) fonts
+  (covering Turkish İ/ı/Ş/ş/Ğ/ğ/Ö/ö/Ü/ü/Ç/ç; see [`src/text.rs`](src/text.rs)).
+  An Arabic UI option existed up to v0.7.0 and was removed to free flash for
+  dual OTA slots (stored byte `2` falls back to Türkçe).
+- **Resilience**: if WiFi fails to connect at boot, the device retries saved
+  credentials a bounded number of times (showing a "reconnecting" status when
+  cached data exists) and then drops into the on-device WiFi setup flow. A
+  failed/slow NTP sync isn't fatal — ESP-IDF SNTP finishes in the background.
+  If the cloud is unreachable, the dashboard keeps running from the NVS prayer
+  cache and retries refresh requests every 5 minutes.
 - **Touch calibration**: see [Touch calibration](#touch-calibration) for the
-  first-boot wizard, the raw→screen affine mapping, and re-calibration.
-- **NVS caching of prayer data**: the fetched month is JSON-serialized into
-  the `namaz`/`days` NVS blob (see [`src/cache.rs`](src/cache.rs)) every time
-  a fetch succeeds. At boot, the cache is tried *before* any network
-  activity; if it holds data, the dashboard can render as soon as WiFi+NTP
-  are ready without waiting on ezanvakti.emushaf.net at all. The blocking
-  "indiriliyor..." fetch screen from a completely empty flash (very first
-  boot, or a corrupt/erased NVS) is the only time a boot actually waits on
-  the HTTPS call.
+  first-boot wizard, raw→screen affine mapping, and re-calibration.
+- **NVS caching of prayer data**: the compact `PrayerPack` v2 JSON (~2.6 KB for
+  32 days) is persisted verbatim into the `namaz`/`days` NVS blob
+  ([`src/cache.rs`](src/cache.rs)). At boot, the cache is loaded before network
+  activity so the dashboard appears immediately once WiFi+NTP are ready. Legacy
+  `v: 1` blobs (without `Gunes`) are ignored at load time so the device
+  requests a fresh `v: 2` pack automatically.
+
+## Cloud backend (`cloud/`)
+
+The [`cloud/`](cloud/) directory contains the self-contained AWS backend
+(Terraform + Go Lambda) that decouples the ESP32 from direct external HTTPS
+calls to `ezanvakti.emushaf.net` while staying within AWS Free Tier and the
+platform's policy rules (`iot-device-sdk/tflint/policies/cloud.rego`). See
+[`docs/cloud-prayer-times-plan.md`](docs/cloud-prayer-times-plan.md) for the
+full design rationale.
+
+```mermaid
+flowchart TD
+    ESP["ESP32 Device (vaktus)"]
+    SHADOW["AWS IoT Named Shadow: vaktus"]
+    RULE_P["IoT Rule: vaktus_prayers (Basic Ingest)"]
+    RULE_L["IoT Rule: vaktus_location (Basic Ingest)"]
+    SQS["SQS Standard: vaktus-requests"]
+    LAMBDA["Go Lambda: vaktus-cloud (128 MB, max_concurrency=2)"]
+    S3["S3 Bucket: vaktus-data-<account>"]
+    API["ezanvakti.emushaf.net (timeout <= 5s)"]
+
+    ESP <-->|"reported + desired delta"| SHADOW
+    ESP -->|"Publish: $aws/rules/vaktus_prayers/<thing>"| RULE_P
+    ESP -->|"Publish: $aws/rules/vaktus_location/<thing>"| RULE_L
+    RULE_P --> SQS
+    RULE_L --> SQS
+    SQS -->|"ESM batch=1, max_concurrency=2"| LAMBDA
+    LAMBDA <-->|"Read/Write cache & archive"| S3
+    LAMBDA -->|"Cache miss / refresh (HTTPS)"| API
+    LAMBDA -->|"Publish retain=true: cmd/<thing>/prayers"| ESP
+    LAMBDA -->|"Publish: cmd/<thing>/location (<= 7 matches)"| ESP
+```
+
+### What `cloud/` contains
+
+```
+cloud/
+├── main.tf, variables.tf, outputs.tf, versions.tf   S3, SQS, IAM, IoT rules, Lambda build & deploy
+├── .tflint.hcl                                      OPA/platform policy linting config
+└── lambda/vaktus_cloud/
+    ├── main.go              SQS handler routing `prayers` and `location` requests + IoT publish
+    ├── emushaf.go           HTTP client (<= 5s timeout), `PrayerPack` v2 builder (`Gunes` + `tz_offset_min`)
+    ├── cache.go             S3 read-through cache, historical archiving, stale-while-revalidate
+    ├── search.go            Server-side Turkish/diacritic-folded location filtering (max 7 results)
+    └── vaktus_cloud_test.go Unit tests (shared search fixtures, S3 cache/upgrade, SQS→IoT end-to-end)
+```
+
+### Key responsibilities
+
+- **Zero-cost Basic Ingest & concurrency protection**: devices publish requests
+  to `$aws/rules/vaktus_prayers/<thing>` and
+  `$aws/rules/vaktus_location/<thing>` (Basic Ingest, `$0` messaging fee). Both
+  IoT rules carry `tags = { killable = "true" }` (for the platform guard) and
+  enqueue into a single SQS Standard queue (`vaktus-requests`) consumed by
+  `vaktus-cloud` with `scaling_config.maximum_concurrency = 2`, protecting the
+  account's shared 10-concurrency Lambda pool without reserving slots.
+- **Compact `PrayerPack` v2 & S3 read-through caching**: on a `prayers`
+  request, `vaktus-cloud` checks `prayers/<district_id>/current.json` in S3.
+  If the cached pack matches `v: 2` and still has `>= 14` days remaining, it is
+  served directly from S3 (`< 100 ms`). Otherwise the Lambda fetches
+  `/vakitler/<district_id>` from `ezanvakti.emushaf.net`, extracts each day's
+  `MiladiTarihKisa`, `HicriTarihKisa`, `Imsak`, `Gunes`, `Ogle`, `Ikindi`,
+  `Aksam`, `Yatsi`, and signed UTC offset (`tz_offset_min` from
+  `MiladiTarihUzunIso8601`) into a compact 9-element JSON tuple (~2.6 KB for 32
+  days), stores `current.json`, writes an immutable raw snapshot under
+  `prayers/<district_id>/archive/<YYYY-MM-DD>.json` (365-day S3 lifecycle
+  expiry), and publishes the pack to `cmd/<thing>/prayers` with `retain=true`.
+  If upstream fails, stale S3 data is served (`stale-while-revalidate`); error
+  responses are published with `retain=false` so they never overwrite a good
+  retained pack.
+- **Lazy-cached, server-filtered location search**: on a `location` request
+  (`countries`, `cities`, or `districts`), `vaktus-cloud` lazily fetches only
+  the requested level from `emushaf`, caches it in S3 for 90 days, folds
+  Turkish/European diacritics (matching the shared fixture in
+  [`testdata/location_search_cases.json`](testdata/location_search_cases.json)),
+  and publishes at most 7 results (`~400 B`) to `cmd/<thing>/location` — avoiding
+  the raw 18+ KB payloads that would exceed the ESP32's 16 KiB MQTT limit.
+- **Bidirectional `vaktus` Device Shadow config**: language, date mode, and
+  selected location are synchronized through the `vaktus` named shadow
+  (`reported` / `desired`), allowing remote configuration from the platform
+  portal with atomic remote location switches (a new district is committed only
+  after its `PrayerPack` arrives).
+
+### Deploying and testing `cloud/`
+
+Terraform builds the Linux/amd64 Go Lambda binary (`bootstrap`) automatically
+via `terraform_data.build_cloud` whenever any Go source file changes and
+uploads the resulting zip. Deploy using the MFA-protected `aws-vault` profile:
+
+```sh
+cd cloud
+go test -v -race ./...
+aws-vault exec ergousha-admin -- terraform init
+aws-vault exec ergousha-admin -- terraform apply
+```
+
+[`.github/workflows/cloud.yml`](.github/workflows/cloud.yml) runs `gofmt`,
+`go test -v -race ./...`, `terraform fmt`/`validate`, and `tflint` against the
+pinned `iot-device-sdk` OPA policies on every pull request touching `cloud/`.
 
 ## Cloud link and OTA updates
 
 The display is the `vaktus` product of the AWS IoT platform in
 [`iot-platform-infra`](https://github.com/ergousha/iot-platform-infra), next to
 the OPC UA gateway. The cloud link runs on its own thread; the dashboard never
-waits for it, and prayer times keep working with no cloud at all.
+blocks on it, and cached prayer times keep working offline until the 32-day
+window runs out.
 
 Everything the platform defines (enrolment, OTA, the `platform` shadow, the
 bench console, the publish limiter) comes from
 [`iot-device-sdk`](https://github.com/ergousha/iot-device-sdk); this firmware
-adds only its `vaktus` shadow report. Images carry **no secrets**: the
+adds its `vaktus` shadow sync and prayer/location MQTT handlers (backed by
+[`cloud/`](#cloud-backend-cloud)). Images carry **no secrets**: the
 endpoint and provisioning template are compiled in from
 [`platform.toml`](platform.toml), and the claim credential and WiFi reach a
 unit only at the bench, over the serial console.
