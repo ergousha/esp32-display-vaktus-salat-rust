@@ -3,6 +3,7 @@
 
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 
+use namaz_vakti_logic::backlight::BacklightConfig;
 use namaz_vakti_logic::cloud::{DateMode, LocalDirty};
 use namaz_vakti_logic::language::Language;
 
@@ -10,6 +11,11 @@ const NAMESPACE: &str = "settings";
 const KEY_LANG: &str = "lang";
 const KEY_DATEMODE: &str = "datemode";
 const KEY_DIRTY: &str = "dirty";
+const KEY_BL_AUTO: &str = "bl_auto";
+const KEY_BL_DAY: &str = "bl_day";
+const KEY_BL_EVENING: &str = "bl_eve";
+const KEY_BL_NIGHT: &str = "bl_night";
+const KEY_BL_MANUAL: &str = "bl_man";
 
 /// The persisted UI settings, loaded once at boot and updated from the settings
 /// screen or remote `vaktus` shadow deltas.
@@ -17,15 +23,17 @@ const KEY_DIRTY: &str = "dirty";
 pub struct Settings {
     pub language: Language,
     pub date_mode: DateMode,
+    pub backlight: BacklightConfig,
 }
 
 impl Default for Settings {
-    /// Türkçe + Miladi — the firmware's historical defaults, used when nothing
-    /// is stored yet.
+    /// Türkçe + Miladi + automatic sunrise/sunset backlight dimming — the
+    /// firmware's defaults used when nothing is stored yet.
     fn default() -> Self {
         Settings {
             language: Language::default(),
             date_mode: DateMode::Miladi,
+            backlight: BacklightConfig::default(),
         }
     }
 }
@@ -39,6 +47,7 @@ pub fn open(nvs: EspDefaultNvsPartition) -> anyhow::Result<EspNvs<NvsDefault>> {
 /// missing/unreadable value.
 pub fn load(nvs: &EspNvs<NvsDefault>) -> Settings {
     let defaults = Settings::default();
+    let bl = defaults.backlight;
     Settings {
         language: read_u8(nvs, KEY_LANG)
             .map(Language::from_u8)
@@ -46,6 +55,16 @@ pub fn load(nvs: &EspNvs<NvsDefault>) -> Settings {
         date_mode: read_u8(nvs, KEY_DATEMODE)
             .map(DateMode::from_u8)
             .unwrap_or(defaults.date_mode),
+        backlight: BacklightConfig {
+            auto_dim: read_u8(nvs, KEY_BL_AUTO)
+                .map(|v| v != 0)
+                .unwrap_or(bl.auto_dim),
+            day: read_u8(nvs, KEY_BL_DAY).unwrap_or(bl.day),
+            evening: read_u8(nvs, KEY_BL_EVENING).unwrap_or(bl.evening),
+            night: read_u8(nvs, KEY_BL_NIGHT).unwrap_or(bl.night),
+            manual: read_u8(nvs, KEY_BL_MANUAL).unwrap_or(bl.manual),
+        }
+        .sanitized(),
     }
 }
 
@@ -60,6 +79,23 @@ pub fn save_language(nvs: &EspNvs<NvsDefault>, language: Language) {
 pub fn save_date_mode(nvs: &EspNvs<NvsDefault>, date_mode: DateMode) {
     if let Err(e) = nvs.set_u8(KEY_DATEMODE, date_mode.to_u8()) {
         log::warn!("Failed to persist date mode to NVS: {e:?}");
+    }
+}
+
+/// Persists the backlight configuration (auto-dim flag + perceived brightness
+/// percentages).
+pub fn save_backlight(nvs: &EspNvs<NvsDefault>, config: BacklightConfig) {
+    let cfg = config.sanitized();
+    for (key, val) in [
+        (KEY_BL_AUTO, u8::from(cfg.auto_dim)),
+        (KEY_BL_DAY, cfg.day),
+        (KEY_BL_EVENING, cfg.evening),
+        (KEY_BL_NIGHT, cfg.night),
+        (KEY_BL_MANUAL, cfg.manual),
+    ] {
+        if let Err(e) = nvs.set_u8(key, val) {
+            log::warn!("Failed to persist backlight key '{key}' to NVS: {e:?}");
+        }
     }
 }
 

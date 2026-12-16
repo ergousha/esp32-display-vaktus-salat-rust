@@ -5,7 +5,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::time_utils::{
-    amsterdam_offset_seconds, days_until, parse_hhmm_to_seconds, parse_iso_date, LocalTime,
+    amsterdam_offset_seconds, civil_from_days, days_until, format_date_key, parse_hhmm_to_seconds,
+    parse_iso_date, LocalTime, SECS_PER_DAY,
 };
 
 /// Wire format version for [`PrayerPack`].
@@ -213,6 +214,20 @@ pub fn resolve_offset_seconds(days: &[DayTimes], epoch: i64) -> i64 {
         .map(|d| d.tz_offset_min)
         .unwrap_or(candidate_min);
     resolved_min as i64 * 60
+}
+
+/// Resolves the UTC epoch second for sunrise (`is_sunrise = true`) or sunset
+/// (`is_sunrise = false`) on `civil_day` (days since 1970-01-01).
+pub(crate) fn day_solar_epoch(days: &[DayTimes], civil_day: i64, is_sunrise: bool) -> Option<i64> {
+    let (y, m, d) = civil_from_days(civil_day);
+    let key = format_date_key(y, m, d);
+    let row = days.iter().find(|r| r.date == key)?;
+    let sod = if is_sunrise {
+        row.sunrise_seconds()?
+    } else {
+        row.sunset_seconds()?
+    };
+    Some(civil_day * SECS_PER_DAY + sod as i64 - row.tz_offset_min as i64 * 60)
 }
 
 #[cfg(test)]

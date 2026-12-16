@@ -625,7 +625,12 @@ fn build_report(nvs: &EspDefaultNvsPartition, last_error: Option<String>) -> wir
         location: None,
         location_id: None,
         language: None,
-        config: DeviceConfig::new(settings.language, settings.date_mode, location),
+        config: DeviceConfig::new(
+            settings.language,
+            settings.date_mode,
+            location,
+            settings.backlight,
+        ),
         prayer_cache,
         last_error,
     }

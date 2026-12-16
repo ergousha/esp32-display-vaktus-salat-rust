@@ -10,10 +10,8 @@
 //! day's night (`yesterday sunset → today sunrise`) and uses yesterday's
 //! planetary day ruler.
 
-use crate::prayer_times::{resolve_offset_seconds, DayTimes};
-use crate::time_utils::{
-    civil_from_days, days_from_civil, format_date_key, weekday_from_days, LocalTime, SECS_PER_DAY,
-};
+use crate::prayer_times::{day_solar_epoch, resolve_offset_seconds, DayTimes};
+use crate::time_utils::{days_from_civil, weekday_from_days, LocalTime, SECS_PER_DAY};
 
 /// The seven classical planets in Chaldean (descending orbital) order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,20 +135,6 @@ pub struct PlanetarySnapshot {
     pub window: [PlanetaryHour; 5],
     /// Index (`0..5`) inside [`Self::window`] corresponding to [`Self::current`].
     pub window_current_idx: usize,
-}
-
-/// Resolves the UTC epoch second for sunrise (`is_sunrise = true`) or sunset
-/// (`is_sunrise = false`) on `civil_day` (days since 1970-01-01).
-fn day_solar_epoch(days: &[DayTimes], civil_day: i64, is_sunrise: bool) -> Option<i64> {
-    let (y, m, d) = civil_from_days(civil_day);
-    let key = format_date_key(y, m, d);
-    let row = days.iter().find(|r| r.date == key)?;
-    let sod = if is_sunrise {
-        row.sunrise_seconds()?
-    } else {
-        row.sunset_seconds()?
-    };
-    Some(civil_day * SECS_PER_DAY + sod as i64 - row.tz_offset_min as i64 * 60)
 }
 
 /// Converts a UTC epoch timestamp into local `(hour, minute)` using the day

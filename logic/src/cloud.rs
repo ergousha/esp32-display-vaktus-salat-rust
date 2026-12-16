@@ -9,6 +9,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::backlight::{BacklightConfig, MAX_BRIGHTNESS_PERCENT, MIN_BRIGHTNESS_PERCENT};
 use crate::language::Language;
 use crate::location::SelectedLocation;
 use crate::prayer_times::PrayerPack;
@@ -131,14 +132,22 @@ pub struct DeviceConfig {
     pub language: String,
     pub date_mode: String,
     pub location: SelectedLocation,
+    #[serde(default)]
+    pub backlight: BacklightConfig,
 }
 
 impl DeviceConfig {
-    pub fn new(language: Language, date_mode: DateMode, location: SelectedLocation) -> Self {
+    pub fn new(
+        language: Language,
+        date_mode: DateMode,
+        location: SelectedLocation,
+        backlight: BacklightConfig,
+    ) -> Self {
         Self {
             language: language.as_code().to_string(),
             date_mode: date_mode.as_code().to_string(),
             location,
+            backlight: backlight.sanitized(),
         }
     }
 }
@@ -201,11 +210,12 @@ pub struct LocalDirty {
     pub language: bool,
     pub date_mode: bool,
     pub location: bool,
+    pub backlight: bool,
 }
 
 impl LocalDirty {
     pub fn is_empty(self) -> bool {
-        !self.language && !self.date_mode && !self.location
+        !self.language && !self.date_mode && !self.location && !self.backlight
     }
 
     pub fn merge(self, other: Self) -> Self {
@@ -213,18 +223,23 @@ impl LocalDirty {
             language: self.language || other.language,
             date_mode: self.date_mode || other.date_mode,
             location: self.location || other.location,
+            backlight: self.backlight || other.backlight,
         }
     }
 
     pub fn to_u8(self) -> u8 {
-        (u8::from(self.language)) | (u8::from(self.date_mode) << 1) | (u8::from(self.location) << 2)
+        (u8::from(self.language))
+            | (u8::from(self.date_mode) << 1)
+            | (u8::from(self.location) << 2)
+            | (u8::from(self.backlight) << 3)
     }
 
     pub fn from_u8(bits: u8) -> Self {
         Self {
-            language: (bits & 0b001) != 0,
-            date_mode: (bits & 0b010) != 0,
-            location: (bits & 0b100) != 0,
+            language: (bits & 0b0001) != 0,
+            date_mode: (bits & 0b0010) != 0,
+            location: (bits & 0b0100) != 0,
+            backlight: (bits & 0b1000) != 0,
         }
     }
 }
@@ -253,6 +268,9 @@ pub fn shadow_report_clearing_desired(report: &Report, dirty: LocalDirty) -> Vec
         }
         if dirty.location {
             desired_cfg.insert("location".to_string(), Value::Null);
+        }
+        if dirty.backlight {
+            desired_cfg.insert("backlight".to_string(), Value::Null);
         }
         let mut desired = Map::new();
         desired.insert("config".to_string(), Value::Object(desired_cfg));
@@ -287,6 +305,30 @@ impl LocationDelta {
     }
 }
 
+/// Partial backlight leaf fields from an AWS IoT shadow delta.
+///
+/// Percentages are parsed as `i32` so out-of-range remote values (e.g. `0` or
+/// `150`) are reported as validation errors in [`AppliedDelta::errors`] rather
+/// than failing deserialization of the entire shadow delta.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct BacklightDelta {
+    pub auto_dim: Option<bool>,
+    pub day: Option<i32>,
+    pub evening: Option<i32>,
+    pub night: Option<i32>,
+    pub manual: Option<i32>,
+}
+
+impl BacklightDelta {
+    pub fn is_empty(&self) -> bool {
+        self.auto_dim.is_none()
+            && self.day.is_none()
+            && self.evening.is_none()
+            && self.night.is_none()
+            && self.manual.is_none()
+    }
+}
+
 /// Partial `config` object from `update/delta` (`state.config`) or
 /// `get/accepted` (`state.delta.config`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -294,6 +336,7 @@ pub struct DesiredConfigDelta {
     pub language: Option<String>,
     pub date_mode: Option<String>,
     pub location: Option<LocationDelta>,
+    pub backlight: Option<BacklightDelta>,
 }
 
 impl DesiredConfigDelta {
@@ -301,6 +344,7 @@ impl DesiredConfigDelta {
         self.language.is_none()
             && self.date_mode.is_none()
             && self.location.as_ref().is_none_or(LocationDelta::is_empty)
+            && self.backlight.as_ref().is_none_or(BacklightDelta::is_empty)
     }
 
     /// Merges the partial leaf fields in `self` onto the device's current
@@ -310,6 +354,7 @@ impl DesiredConfigDelta {
         current_language: Language,
         current_date_mode: DateMode,
         current_location: &SelectedLocation,
+        current_backlight: BacklightConfig,
     ) -> AppliedDelta {
         let mut out = AppliedDelta::default();
 
@@ -360,7 +405,54 @@ impl DesiredConfigDelta {
             }
         }
 
+        if let Some(ref bl_delta) = self.backlight {
+            if !bl_delta.is_empty() {
+                let current = current_backlight.sanitized();
+                let mut merged = current;
+                if let Some(auto_dim) = bl_delta.auto_dim {
+                    merged.auto_dim = auto_dim;
+                }
+                apply_backlight_percent(bl_delta.day, "day", &mut merged.day, &mut out.errors);
+                apply_backlight_percent(
+                    bl_delta.evening,
+                    "evening",
+                    &mut merged.evening,
+                    &mut out.errors,
+                );
+                apply_backlight_percent(
+                    bl_delta.night,
+                    "night",
+                    &mut merged.night,
+                    &mut out.errors,
+                );
+                apply_backlight_percent(
+                    bl_delta.manual,
+                    "manual",
+                    &mut merged.manual,
+                    &mut out.errors,
+                );
+                if merged != current {
+                    out.backlight = Some(merged);
+                }
+            }
+        }
+
         out
+    }
+}
+
+fn apply_backlight_percent(
+    candidate: Option<i32>,
+    field: &str,
+    target: &mut u8,
+    errors: &mut Vec<String>,
+) {
+    if let Some(raw) = candidate {
+        if (i32::from(MIN_BRIGHTNESS_PERCENT)..=i32::from(MAX_BRIGHTNESS_PERCENT)).contains(&raw) {
+            *target = raw as u8;
+        } else {
+            errors.push(format!("invalid_backlight_{field}:{raw}"));
+        }
     }
 }
 
@@ -370,6 +462,7 @@ pub struct AppliedDelta {
     pub language: Option<Language>,
     pub date_mode: Option<DateMode>,
     pub location: Option<SelectedLocation>,
+    pub backlight: Option<BacklightConfig>,
     pub errors: Vec<String>,
 }
 
@@ -420,6 +513,7 @@ mod tests {
                 Language::Turkish,
                 DateMode::Miladi,
                 SelectedLocation::default_haarlem(),
+                BacklightConfig::default(),
             ),
             prayer_cache: Some(PrayerCacheSummary {
                 district_id: "13877".into(),
@@ -445,6 +539,11 @@ mod tests {
         assert_eq!(rep["config"]["language"], "tr");
         assert_eq!(rep["config"]["date_mode"], "miladi");
         assert_eq!(rep["config"]["location"]["district_id"], "13877");
+        assert_eq!(rep["config"]["backlight"]["auto_dim"], true);
+        assert_eq!(rep["config"]["backlight"]["day"], 100);
+        assert_eq!(rep["config"]["backlight"]["evening"], 75);
+        assert_eq!(rep["config"]["backlight"]["night"], 50);
+        assert_eq!(rep["config"]["backlight"]["manual"], 100);
         assert_eq!(rep["prayer_cache"]["valid_until"], "2027-01-09");
         assert_eq!(rep["prayer_cache"]["days"], 32);
         assert!(v["state"].get("desired").is_none());
@@ -457,6 +556,7 @@ mod tests {
             language: true,
             date_mode: false,
             location: true,
+            backlight: true,
         };
         let v: Value =
             serde_json::from_slice(&shadow_report_clearing_desired(&report, dirty)).unwrap();
@@ -464,6 +564,7 @@ mod tests {
         assert!(desired_cfg.get("language").unwrap().is_null());
         assert!(desired_cfg.get("date_mode").is_none());
         assert!(desired_cfg.get("location").unwrap().is_null());
+        assert!(desired_cfg.get("backlight").unwrap().is_null());
     }
 
     #[test]
@@ -485,15 +586,86 @@ mod tests {
             Language::Turkish,
             DateMode::Miladi,
             &SelectedLocation::default_haarlem(),
+            BacklightConfig::default(),
         );
         assert!(applied.errors.is_empty());
         assert_eq!(applied.language, Some(Language::English));
         assert_eq!(applied.date_mode, None);
+        assert_eq!(applied.backlight, None);
         let loc = applied.location.unwrap();
         assert_eq!(loc.country_id, "4");
         assert_eq!(loc.city_id, "721");
         assert_eq!(loc.district_id, "13801");
         assert_eq!(loc.district_name, "AMSTERDAM");
+    }
+
+    #[test]
+    fn partial_backlight_delta_merges_and_validates_bounds() {
+        let payload = br#"{
+            "state": {
+                "config": {
+                    "backlight": {
+                        "auto_dim": false,
+                        "night": 35,
+                        "manual": 80
+                    }
+                }
+            }
+        }"#;
+        let delta = parse_shadow_delta(true, payload).unwrap().unwrap();
+        let applied = delta.apply_delta(
+            Language::Turkish,
+            DateMode::Miladi,
+            &SelectedLocation::default_haarlem(),
+            BacklightConfig::default(),
+        );
+        assert!(applied.errors.is_empty());
+        assert_eq!(
+            applied.backlight,
+            Some(BacklightConfig {
+                auto_dim: false,
+                day: 100,
+                evening: 75,
+                night: 35,
+                manual: 80,
+            })
+        );
+
+        let bad_payload = br#"{
+            "state": {
+                "config": {
+                    "backlight": {
+                        "day": 150,
+                        "evening": 5,
+                        "night": -10,
+                        "manual": 40
+                    }
+                }
+            }
+        }"#;
+        let bad_delta = parse_shadow_delta(true, bad_payload).unwrap().unwrap();
+        let bad_applied = bad_delta.apply_delta(
+            Language::Turkish,
+            DateMode::Miladi,
+            &SelectedLocation::default_haarlem(),
+            BacklightConfig::default(),
+        );
+        // Valid leaf field (`manual: 40`) still applies; out-of-range fields are rejected.
+        assert_eq!(
+            bad_applied.backlight,
+            Some(BacklightConfig {
+                manual: 40,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            bad_applied.errors,
+            vec![
+                "invalid_backlight_day:150",
+                "invalid_backlight_evening:5",
+                "invalid_backlight_night:-10",
+            ]
+        );
     }
 
     #[test]
@@ -510,6 +682,7 @@ mod tests {
             Language::Turkish,
             DateMode::Miladi,
             &SelectedLocation::default_haarlem(),
+            BacklightConfig::default(),
         );
         assert_eq!(applied.date_mode, Some(DateMode::Hijri));
         assert!(applied.errors.is_empty());
@@ -538,10 +711,12 @@ mod tests {
             Language::Turkish,
             DateMode::Miladi,
             &SelectedLocation::default_haarlem(),
+            BacklightConfig::default(),
         );
         assert_eq!(applied.language, None);
         assert_eq!(applied.date_mode, None);
         assert_eq!(applied.location, None);
+        assert_eq!(applied.backlight, None);
         assert_eq!(applied.errors.len(), 3);
     }
 
@@ -590,7 +765,7 @@ mod tests {
             assert_eq!(DateMode::from_u8(mode.to_u8()), mode);
             assert_eq!(DateMode::from_code(mode.as_code()), Some(mode));
         }
-        for bits in 0u8..8 {
+        for bits in 0u8..16 {
             let d = LocalDirty::from_u8(bits);
             assert_eq!(d.to_u8(), bits);
         }

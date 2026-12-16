@@ -8,6 +8,7 @@
 //! depends on this crate via a path dependency and re-exports the bits it
 //! needs from `src/time_utils.rs` and `src/prayer.rs`.
 
+pub mod backlight;
 pub mod cloud;
 pub mod language;
 pub mod location;
