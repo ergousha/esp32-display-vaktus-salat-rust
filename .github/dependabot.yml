@@ -27,10 +27,17 @@ updates:
   # Rust firmware (/) and host-testable logic crate (/logic).
   # Wait until a release is two weeks old (as iot-platform does): most
   # malicious releases are yanked within days.
+  # Exclude rust-toolchain(.toml): root rust-toolchain.toml pins the custom
+  # espup `esp` toolchain, which is not installed in Dependabot's Cargo
+  # updater container (dependabot-core also renames rust-toolchain.toml to
+  # `rust-toolchain` before filtering). `cargo update` works on stable.
   - package-ecosystem: "cargo"
     directories:
       - "/"
       - "/logic"
+    exclude-paths:
+      - "rust-toolchain"
+      - "rust-toolchain.toml"
     multi-ecosystem-group: "dependencies"
     patterns:
       - "*"
