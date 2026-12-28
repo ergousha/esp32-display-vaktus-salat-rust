@@ -35,7 +35,7 @@ Triggers on: `push` to main/develop, `pull_request` to main/develop
 
 #### `security-audit.yml`
 Security vulnerability scanning:
-- Runs `cargo audit` on both the root firmware `Cargo.lock` and `logic/Cargo.lock`
+- Runs `cargo audit` on `Cargo.lock` (covering firmware and `logic/` dependencies)
 - Runs `govulncheck` on the `cloud/` Go Lambda module
 - Scheduled weekly on Mondays at 00:00 UTC
 
@@ -183,7 +183,7 @@ All version updates wait 14 days after release (`cooldown.default-days: 14`); se
 
 ## Security Scanning
 
-- Runs weekly vulnerability audits via `cargo audit` (both `Cargo.lock` and `logic/Cargo.lock`) and `govulncheck` (`cloud/`)
+- Runs weekly vulnerability audits via `cargo audit` (`Cargo.lock`) and `govulncheck` (`cloud/`)
 - Also checks on all PRs and pushes
 - Blocks merging if vulnerabilities are found
 
