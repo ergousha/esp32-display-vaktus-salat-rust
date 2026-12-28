@@ -7,7 +7,6 @@
 Cargo.toml @ergousha
 Cargo.lock @ergousha
 logic/Cargo.toml @ergousha
-logic/Cargo.lock @ergousha
 build.rs @ergousha
 cloud/go.mod @ergousha
 cloud/go.sum @ergousha
