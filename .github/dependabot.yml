@@ -1,51 +1,65 @@
 version: 2
-updates:
-  # Enable version updates for Rust dependencies
-  - package-ecosystem: "cargo"
-    directory: "/"
+
+# Group all version updates across every ecosystem into a single weekly PR.
+#
+# Commit prefix is `chore` (`chore(deps):`) rather than `fix`: release.yml cuts
+# an automatic fleet OTA release on `fix:` / `feat:`, so defaulting a mixed
+# firmware + cloud + CI PR to `chore(deps):` prevents non-firmware updates from
+# rolling out a firmware image. When the PR bumps firmware crates you want to
+# ship, change the squash-merge title to `fix(deps): ...`.
+#
+# Dependabot security updates bypass this group and the cooldown, opening
+# immediate PRs when an advisory is published.
+# No custom labels are set: Dependabot applies its built-in `dependencies` and
+# ecosystem labels automatically.
+multi-ecosystem-groups:
+  dependencies:
     schedule:
       interval: "weekly"
       day: "monday"
       time: "03:00"
-    # Wait until a release is two weeks old (as iot-platform does): most
-    # malicious releases are yanked within days.
+    open-pull-requests-limit: 1
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+
+updates:
+  # Rust firmware (/) and host-testable logic crate (/logic).
+  # Wait until a release is two weeks old (as iot-platform does): most
+  # malicious releases are yanked within days.
+  - package-ecosystem: "cargo"
+    directories:
+      - "/"
+      - "/logic"
+    multi-ecosystem-group: "dependencies"
+    patterns:
+      - "*"
     cooldown:
       default-days: 14
-    open-pull-requests-limit: 10
-    reviewers:
-      - "eakin"
-    labels:
-      - "dependencies"
-      - "rust"
-    commit-message:
-      # fix(deps): a merged dependency update is released (a patch).
-      prefix: "fix"
-      prefix-scope: "deps"
-      include: "scope"
-    allow:
-      - dependency-type: "direct"
-      - dependency-type: "indirect"
-    ignore:
-      # Add any dependencies you want to ignore updates for
-      # - dependency-name: "some-crate"
 
-  # Enable version updates for GitHub Actions
+  # Cloud Lambda Go modules (/cloud/go.mod).
+  - package-ecosystem: "gomod"
+    directory: "/cloud"
+    multi-ecosystem-group: "dependencies"
+    patterns:
+      - "*"
+    cooldown:
+      default-days: 14
+
+  # Cloud Terraform providers (/cloud/versions.tf and .terraform.lock.hcl).
+  - package-ecosystem: "terraform"
+    directory: "/cloud"
+    multi-ecosystem-group: "dependencies"
+    patterns:
+      - "*"
+    cooldown:
+      default-days: 14
+
+  # GitHub Actions workflows (pinned by commit SHA).
   - package-ecosystem: "github-actions"
     directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "04:00"
-    # Wait until a release is two weeks old (as iot-platform does): most
-    # malicious releases are yanked within days.
+    multi-ecosystem-group: "dependencies"
+    patterns:
+      - "*"
     cooldown:
       default-days: 14
-    open-pull-requests-limit: 5
-    reviewers:
-      - "eakin"
-    labels:
-      - "dependencies"
-      - "ci"
-    commit-message:
-      prefix: "ci"
-      include: "scope"

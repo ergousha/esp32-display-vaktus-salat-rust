@@ -35,8 +35,9 @@ Triggers on: `push` to main/develop, `pull_request` to main/develop
 
 #### `security-audit.yml`
 Security vulnerability scanning:
-- Uses `rustsec/audit-check-action` to check dependencies
-- Scheduled weekly on Mondays
+- Runs `cargo audit` on both the root firmware `Cargo.lock` and `logic/Cargo.lock`
+- Runs `govulncheck` on the `cloud/` Go Lambda module
+- Scheduled weekly on Mondays at 00:00 UTC
 
 Triggers on: `push` to main/develop, `pull_request` to main/develop, weekly schedule
 
@@ -62,17 +63,19 @@ an email at each step. There is no release PR and no GitHub App.
 ### Automation
 
 #### `dependabot.yml`
-Automated dependency updates:
-- **Cargo**: Updates Rust dependencies weekly on Mondays
-- **GitHub Actions**: Updates workflow action versions weekly
+Automated dependency updates via a single `multi-ecosystem-groups` group (`dependencies`) so all version updates arrive in one weekly PR on Mondays (03:00 UTC), with a 14-day release cooldown:
+- **Cargo**: Root firmware (`/`) and host-testable logic crate (`/logic`)
+- **Go modules**: Cloud Lambda (`/cloud`)
+- **Terraform**: Cloud providers (`/cloud`)
+- **GitHub Actions**: Workflow action SHAs (`/`)
 
-Auto-generated PRs with labels `dependencies` and appropriate ecosystem tags.
+Dependabot security updates bypass the group and cooldown to open immediate PRs on advisories.
 
 ### Configuration Files
 
 #### `CODEOWNERS`
 Defines code ownership and review requirements:
-- `eakin` is owner of all files by default
+- `ergousha` is owner of all files by default
 - Required for PR reviews
 
 #### `pull_request_template.md`
@@ -170,15 +173,17 @@ cargo build --release
 
 ## Dependabot Configuration
 
-Dependabot creates weekly PRs for:
-- Direct and indirect Rust dependencies
-- GitHub Actions
+Dependabot creates a single grouped weekly PR (`chore(deps):`) covering:
+- Rust crates in `/` and `/logic`
+- Go modules in `/cloud`
+- Terraform providers in `/cloud`
+- GitHub Actions in `/`
 
-PRs are labeled with `dependencies` tag and assigned to `eakin`.
+All version updates wait 14 days after release (`cooldown.default-days: 14`); security updates open immediately.
 
 ## Security Scanning
 
-- Runs weekly security audits via `rustsec`
+- Runs weekly vulnerability audits via `cargo audit` (both `Cargo.lock` and `logic/Cargo.lock`) and `govulncheck` (`cloud/`)
 - Also checks on all PRs and pushes
 - Blocks merging if vulnerabilities are found
 
@@ -186,8 +191,10 @@ PRs are labeled with `dependencies` tag and assigned to `eakin`.
 
 Merge a pull request whose title is a conventional commit: `fix: ...` releases
 a patch, `feat: ...` a minor version, and anything else (`docs:`, `chore:`,
-`ci:`, `refactor:`) nothing. Dependabot's cargo bumps are `fix(deps):`, so a
-merged dependency update ships; its GitHub Actions bumps are `ci:` and do not.
+`ci:`, `refactor:`) nothing. Dependabot's grouped weekly PR defaults to
+`chore(deps):` so non-firmware bumps (Actions, Terraform, cloud Go) do not cut
+a firmware release; when a Dependabot PR bumps firmware crates you want to ship,
+change the squash-merge title to `fix(deps): ...`.
 Every release goes to the canary first; the fleet follows after the soak
 without a click. `iot-platform/scripts/ota.sh status vaktus` shows where it
 is; `hold`, `promote`, `rerun` and `rollback` are the overrides.
