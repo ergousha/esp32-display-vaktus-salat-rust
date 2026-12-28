@@ -1,9 +1,15 @@
-* @eakin
+* @ergousha
 
 # Workflows
-.github/workflows/ @eakin
+.github/workflows/ @ergousha
 
 # Build and dependencies
-Cargo.toml @eakin
-Cargo.lock @eakin
-build.rs @eakin
+Cargo.toml @ergousha
+Cargo.lock @ergousha
+logic/Cargo.toml @ergousha
+logic/Cargo.lock @ergousha
+build.rs @ergousha
+cloud/go.mod @ergousha
+cloud/go.sum @ergousha
+cloud/versions.tf @ergousha
+cloud/.terraform.lock.hcl @ergousha

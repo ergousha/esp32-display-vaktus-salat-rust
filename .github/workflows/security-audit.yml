@@ -9,6 +9,12 @@ on:
     # Run weekly on Monday at 00:00 UTC
     - cron: '0 0 * * 1'
 
+permissions: {}
+
+concurrency:
+  group: security-audit-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   security_audit:
     name: Security Audit
@@ -22,14 +28,39 @@ jobs:
     env:
       RUSTUP_TOOLCHAIN: stable
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      
+
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
-      
+
       - name: Install cargo-audit
         run: cargo install cargo-audit --version 0.22.2 --locked
-      
-      - name: Run security audit
-        run: cargo audit
+
+      - name: Run security audit (firmware)
+        run: cargo audit -f Cargo.lock
+
+      - name: Run security audit (logic crate)
+        run: cargo audit -f logic/Cargo.lock
+
+  go_vulncheck:
+    name: Go Vulnerabilities (govulncheck)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: cloud
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: cloud/go.mod
+          cache: false
+
+      # Reports only vulnerabilities in code the Lambda actually calls.
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
